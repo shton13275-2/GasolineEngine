@@ -393,12 +393,19 @@ fragment BloomFragmentOutput bloom_fragment(
         // that are too far behind the visible surface.
         const float minHitThickness = 0.002;
         const float maxHitThickness = 0.08;
+        // The march step grows geometrically (0.035 * 1.03^n) so 96 steps cover
+        // about 19 world units instead of 2.3. The accepted hit thickness grows
+        // with the local step so far hits are not rejected as too thick.
+        const float stepGrowth = 1.03;
 
         // March in world space, then compare the ray point with the scene point
         // reconstructed from the depth sample at the projected screen position.
-        for (uint step = 1; step <= 64; ++step) {
+        for (uint step = 1; step <= 96; ++step) {
             diagnosticRayMarchSteps = float(step);
-            const float distanceAlongRay = 0.12 + 0.035 * float(step - 1);
+            const float growthPower = pow(stepGrowth, float(step - 1));
+            const float distanceAlongRay =
+                0.12 + 0.035 * (growthPower - 1.0) / (stepGrowth - 1.0);
+            const float hitThickness = max(maxHitThickness, 0.25 * 0.035 * growthPower);
             const float3 samplePosition = rayOrigin + reflectedDirection * distanceAlongRay;
             const float4 clip = constants.viewProjection * float4(samplePosition, 1.0);
             if (clip.w <= 0.001) break;
@@ -428,9 +435,9 @@ fragment BloomFragmentOutput bloom_fragment(
                     float lowDistance = previousRayDistance;
                     float highDistance = distanceAlongRay;
 
-                    // Four binary steps reduce the 0.035-unit march interval
-                    // to roughly 0.0022 world units without another full trace.
-                    for (uint refine = 0; refine < 4; ++refine) {
+                    // Six binary steps reduce the local march interval (0.035 up to
+                    // about 0.6 world units at the far end) by a factor of 64.
+                    for (uint refine = 0; refine < 6; ++refine) {
                         const float middleDistance = (lowDistance + highDistance) * 0.5;
                         const float3 middlePosition =
                             rayOrigin + reflectedDirection * middleDistance;
@@ -495,7 +502,7 @@ fragment BloomFragmentOutput bloom_fragment(
                                     length(refinedPosition - constants.cameraPosition.xyz) -
                                     length(candidateWorldPosition - constants.cameraPosition.xyz);
                                 if (candidateDelta > minHitThickness &&
-                                    candidateDelta <= maxHitThickness) {
+                                    candidateDelta <= hitThickness) {
                                     hitUV = candidateUV;
                                     hitDistance = highDistance;
                                     hitFound = true;
@@ -522,7 +529,7 @@ fragment BloomFragmentOutput bloom_fragment(
             diagnosticRayHit = 1.0;
             diagnosticHitUV = hitUV;
             reflectionColor = sceneTexture.sample(sceneSampler, hitUV).rgb;
-            const float distanceFade = 1.0 - clamp(hitDistance / 3.0, 0.0, 1.0);
+            const float distanceFade = 1.0 - clamp(hitDistance / 12.0, 0.0, 1.0);
             reflectionWeight = surfaceMask * screenFade *
                 distanceFade * 0.22;
         }
@@ -593,7 +600,7 @@ fragment BloomFragmentOutput bloom_fragment(
     output.diagnostics = float4(
         centerDepth < 0.999 ? 1.0 : 0.0,
         diagnosticReceiverMask,
-        diagnosticRayMarchSteps / 64.0,
+        diagnosticRayMarchSteps / 96.0,
         diagnosticRayHit);
     return output;
 }
@@ -1756,7 +1763,7 @@ void GpuRenderer::processSsrDiagnosticsReadback() {
             if (pixel[1] >= 128U) ++result.reflectivePixels;
             if (pixel[3] >= 128U) ++result.rayHitPixels;
             const auto steps = static_cast<std::uint64_t>(
-                (static_cast<unsigned int>(pixel[2]) * 64U + 127U) / 255U);
+                (static_cast<unsigned int>(pixel[2]) * 96U + 127U) / 255U);
             if (steps > 0U) {
                 ++result.rayMarchPixels;
                 result.rayMarchSteps += steps;
