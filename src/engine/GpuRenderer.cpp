@@ -503,9 +503,48 @@ fragment BloomFragmentOutput bloom_fragment(
                                     length(candidateWorldPosition - constants.cameraPosition.xyz);
                                 if (candidateDelta > minHitThickness &&
                                     candidateDelta <= hitThickness) {
-                                    hitUV = candidateUV;
-                                    hitDistance = highDistance;
-                                    hitFound = true;
+                                    // Reject hits on silhouette edges. A ray that passes
+                                    // under an object (for example below a floating cube)
+                                    // converges on the object's edge pixel, where the depth
+                                    // buffer jumps to the surface behind it. A real surface
+                                    // hit has continuous depth in the four neighboring texels.
+                                    const float2 depthTexel = 1.0 / float2(
+                                        depthTexture.get_width(), depthTexture.get_height());
+                                    const float candidateDistance =
+                                        length(candidateWorldPosition - constants.cameraPosition.xyz);
+                                    const float edgeTolerance = 0.1 + 0.03 * candidateDistance;
+                                    const float2 neighborOffsets[4] = {
+                                        float2(1.0, 0.0), float2(-1.0, 0.0),
+                                        float2(0.0, 1.0), float2(0.0, -1.0)
+                                    };
+                                    bool continuousSurface = true;
+                                    for (uint neighbor = 0; neighbor < 4; ++neighbor) {
+                                        const float2 neighborUV =
+                                            candidateUV + neighborOffsets[neighbor] * depthTexel;
+                                        const float4 neighborSample =
+                                            depthTexture.sample(depthSampler, neighborUV);
+                                        const float neighborDepth = constants.depthFlags.x > 0.5
+                                            ? dot(neighborSample,
+                                                float4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 0.0))
+                                            : neighborSample.r;
+                                        if (neighborDepth >= 0.999) {
+                                            continuousSurface = false;
+                                            break;
+                                        }
+                                        const float3 neighborWorldPosition =
+                                            reconstructWorldPosition(neighborUV, neighborDepth, constants);
+                                        const float neighborDistance =
+                                            length(neighborWorldPosition - constants.cameraPosition.xyz);
+                                        if (abs(neighborDistance - candidateDistance) > edgeTolerance) {
+                                            continuousSurface = false;
+                                            break;
+                                        }
+                                    }
+                                    if (continuousSurface) {
+                                        hitUV = candidateUV;
+                                        hitDistance = highDistance;
+                                        hitFound = true;
+                                    }
                                 }
                             }
                         }
