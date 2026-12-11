@@ -98,7 +98,7 @@ GitHubには少なくとも次のブランチが存在する。
 - Transform（位置・回転・スケール）。
 - 表示/非表示、検索、削除。
 - Wavefront OBJローダー。
-- OBJの位置 `v`、UV `vt`、法線 `vn`、面 `f` の読み込み。
+- OBJの位置 `v`、UV `vt`、法線 `vn`、面 `f` に加え、`mtllib` / `usemtl` と基本MTLメタデータの読み込み。
 - 多角形面の三角形分割。
 - 正/負インデックス。
 - 同じ位置でもUV/法線インデックスが異なる場合の頂点分離。
@@ -147,7 +147,7 @@ GitHubには少なくとも次のブランチが存在する。
 - SDL 3.2.10のshader resource binding規則に合わせ、fragment texture/sampler slot 0を使用する。
 
 ### 未実装・未確認
-- MTL material parsing、materialごとの複数texture。
+- MTL基本メタデータ（`newmtl` / `Ka` / `Kd` / `Ks` / `Ns` / `d` / `Tr` / plain `map_Kd`）と三角形単位のmaterial割り当ては実装済み。CPU/GPU rendererによるmaterial反映、materialごとのtexture選択・GPU texture resource管理は未実装。
 - PNG/JPEG/BMPのGPU texture loader（現GPU loaderはP3 PPMのみ）。
 - mipmapは対応形式で生成し、非対応時は単一レベルへfallbackする。anisotropic filteringとnormal mapは未実装。
 - CPU/GPU共通Renderer API。GPU wireframeはSDL_GPUのline-fill pipelineで実装済み。
@@ -1038,3 +1038,13 @@ GPU shadow target format fallback — 2026-11-03
 - Rechecked `include/engine/Application.hpp` and `src/engine/Application.cpp`: the header declares `int Application::run()`, while the implementation defines only the constructor. Reproduced the failure in an isolated GCC 14.2.0 compile/link check using the current header and implementation: the implementation compiled, but an external caller failed to link with `undefined reference to originalengine::Application::run()`. This remains unresolved because the SDL initialization, window ownership, event-loop, renderer, shutdown, return-value, and error-handling contract is not defined. Do not add a placeholder implementation or remove the declaration without an API decision.
 - Reviewed the current CMake configuration, application input/backend transitions, GPU device probe, GPU frame-recovery helper/tests, collision implementation/tests, OBJ and PPM loaders/tests, GPU diagnostics/tests, and GPU renderer initialization, resize/readback, frame submission, and shutdown paths. No additional reproducible, confirmed code defect was established in those reviewed paths.
 - No physical iPhone test or new SSR log/screenshot was supplied for this review. Keep the 2026-11-08 SSR observation as historical feedback with an unknown tested IPA SHA; do not attribute it to this HEAD or claim the SSR artifact is fixed.
+
+
+## OBJ/MTL metadata ingestion — 2026-12-11
+
+- Extended `Mesh` with `MeshMaterial` metadata and a per-triangle `materialIndex`; unassigned faces use `MeshTriangle::noMaterial`.
+- `ObjMeshLoader` reads OBJ `mtllib` and `usemtl`, loads referenced MTL libraries relative to the OBJ directory, and associates each triangulated face with its selected material. The stream API retains its existing signature and adds an overload accepting an explicit material directory; the legacy stream overload resolves libraries from the current working directory.
+- Supported MTL properties are `newmtl`, `Ka`, `Kd`, `Ks`, `Ns`, `d`, `Tr`, and plain-path `map_Kd`. Quoted paths containing spaces are accepted. `map_Kd` option flags are rejected explicitly; unsupported MTL directives are ignored. Undefined `usemtl` references are represented by default-valued placeholder materials.
+- Missing or malformed referenced MTL files fail the OBJ load without replacing the caller's existing Mesh. Regression coverage checks material values, `Tr` opacity conversion, relative texture path resolution, per-triangle assignment, unresolved material names, unassigned faces, and malformed MTL failure atomicity.
+- This stage does not apply MTL values in CPU/GPU rendering. Renderer shading, per-material texture binding, and per-material GPU resource management remain future work. The GPU path still uses the shared P3 PPM texture.
+- No local compiler/build ran in this GitHub-only session. The matching Actions run must be checked before describing the change as build-verified; no physical iPhone rendering is implied.

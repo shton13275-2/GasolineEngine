@@ -1,6 +1,7 @@
 #include "engine/ObjMeshLoader.hpp"
 
 #include <charconv>
+#include <cmath>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -123,6 +124,180 @@ struct VertexKeyHash {
     }
 };
 
+std::string trimText(std::string value) {
+    const auto first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = value.find_last_not_of(" \t\r\n");
+    return value.substr(first, last - first + 1);
+}
+
+std::string stripComment(const std::string& value) {
+    bool quoted = false;
+    char quote = '\0';
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        const char c = value[i];
+        if ((c == '"' || c == '\'') && (!quoted || c == quote)) {
+            if (quoted) { quoted = false; quote = '\0'; }
+            else { quoted = true; quote = c; }
+        } else if (c == '#' && !quoted) {
+            return value.substr(0, i);
+        }
+    }
+    return value;
+}
+
+std::string unquoteText(std::string value) {
+    value = trimText(std::move(value));
+    if (value.size() >= 2 &&
+        ((value.front() == '"' && value.back() == '"') ||
+         (value.front() == '\'' && value.back() == '\''))) {
+        return value.substr(1, value.size() - 2);
+    }
+    return value;
+}
+
+bool parseMtlLibraryNames(std::istringstream& row,
+                          std::vector<std::filesystem::path>& libraries,
+                          std::size_t lineNumber, std::string* error) {
+    std::string rest;
+    std::getline(row, rest);
+    rest = trimText(stripComment(rest));
+    const std::size_t initialCount = libraries.size();
+    std::size_t cursor = 0;
+    while (cursor < rest.size()) {
+        while (cursor < rest.size() && (rest[cursor] == ' ' || rest[cursor] == '\t')) ++cursor;
+        if (cursor >= rest.size()) break;
+        std::string token;
+        if (rest[cursor] == '"' || rest[cursor] == '\'') {
+            const char quote = rest[cursor++];
+            const auto end = rest.find(quote, cursor);
+            if (end == std::string::npos) {
+                setError(error, "Unterminated quoted mtllib path at line " + std::to_string(lineNumber));
+                return false;
+            }
+            token = rest.substr(cursor, end - cursor);
+            cursor = end + 1;
+        } else {
+            const auto end = rest.find_first_of(" \t", cursor);
+            token = rest.substr(cursor, end == std::string::npos ? std::string::npos : end - cursor);
+            cursor = end == std::string::npos ? rest.size() : end;
+        }
+        if (token.empty()) {
+            setError(error, "Empty mtllib path at line " + std::to_string(lineNumber));
+            return false;
+        }
+        libraries.emplace_back(token);
+    }
+    if (libraries.size() == initialCount) {
+        setError(error, "mtllib has no path at line " + std::to_string(lineNumber));
+        return false;
+    }
+    return true;
+}
+
+std::size_t ensureMaterial(
+    const std::string& name, std::vector<MeshMaterial>& materials,
+    std::unordered_map<std::string, std::size_t>& indices) {
+    const auto found = indices.find(name);
+    if (found != indices.end()) return found->second;
+    const std::size_t index = materials.size();
+    MeshMaterial material;
+    material.name = name;
+    materials.push_back(std::move(material));
+    indices.emplace(name, index);
+    return index;
+}
+
+bool readFiniteFloat(std::istringstream& row, float& value) {
+    return static_cast<bool>(row >> value) && std::isfinite(value);
+}
+
+bool loadMtlFile(
+    const std::filesystem::path& path, std::vector<MeshMaterial>& materials,
+    std::unordered_map<std::string, std::size_t>& indices, std::string* error) {
+    std::ifstream file(path);
+    if (!file) {
+        setError(error, "Could not open MTL file: " + path.string());
+        return false;
+    }
+    std::size_t lineNumber = 0;
+    std::size_t active = MeshTriangle::noMaterial;
+    std::string line;
+    while (std::getline(file, line)) {
+        ++lineNumber;
+        std::istringstream row(line);
+        std::string kind;
+        if (!(row >> kind) || kind.starts_with('#')) continue;
+
+        if (kind == "newmtl") {
+            std::string name;
+            std::getline(row, name);
+            name = unquoteText(trimText(stripComment(name)));
+            if (name.empty()) {
+                setError(error, "Empty newmtl name at line " + std::to_string(lineNumber) + " in " + path.string());
+                return false;
+            }
+            active = ensureMaterial(name, materials, indices);
+            // A later definition with the same name replaces the earlier one.
+            materials[active] = MeshMaterial{};
+            materials[active].name = name;
+            continue;
+        }
+
+        const bool colorProperty = kind == "Ka" || kind == "Kd" || kind == "Ks";
+        const bool scalarProperty = kind == "Ns" || kind == "d" || kind == "Tr";
+        if (!colorProperty && !scalarProperty && kind != "map_Kd") continue;
+        if (active == MeshTriangle::noMaterial) {
+            setError(error, "MTL property before newmtl at line " + std::to_string(lineNumber) + " in " + path.string());
+            return false;
+        }
+
+        MeshMaterial& material = materials[active];
+        if (colorProperty) {
+            std::array<float, 3> value{};
+            if (!readFiniteFloat(row, value[0]) || !readFiniteFloat(row, value[1]) ||
+                !readFiniteFloat(row, value[2])) {
+                setError(error, "Invalid " + kind + " value at line " + std::to_string(lineNumber) + " in " + path.string());
+                return false;
+            }
+            if (kind == "Ka") material.ambient = value;
+            else if (kind == "Kd") material.diffuse = value;
+            else material.specular = value;
+        } else if (kind == "Ns") {
+            if (!readFiniteFloat(row, material.shininess)) {
+                setError(error, "Invalid Ns value at line " + std::to_string(lineNumber) + " in " + path.string());
+                return false;
+            }
+        } else if (kind == "d" || kind == "Tr") {
+            if (!readFiniteFloat(row, material.opacity)) {
+                setError(error, "Invalid " + kind + " value at line " + std::to_string(lineNumber) + " in " + path.string());
+                return false;
+            }
+            if (kind == "Tr") material.opacity = 1.0F - material.opacity;
+        } else {
+            std::string mapName;
+            std::getline(row, mapName);
+            mapName = unquoteText(trimText(stripComment(mapName)));
+            if (mapName.empty()) {
+                setError(error, "Empty map_Kd path at line " + std::to_string(lineNumber) + " in " + path.string());
+                return false;
+            }
+            if (mapName.front() == '-') {
+                setError(error, "map_Kd options are not supported at line " + std::to_string(lineNumber) + " in " + path.string());
+                return false;
+            }
+            std::filesystem::path texturePath(mapName);
+            if (texturePath.is_relative()) texturePath = path.parent_path() / texturePath;
+            material.diffuseTexturePath = texturePath.lexically_normal();
+        }
+    }
+    if (file.bad()) {
+        setError(error, "I/O error while reading MTL file: " + path.string());
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 bool ObjMeshLoader::loadFromFile(
@@ -132,16 +307,26 @@ bool ObjMeshLoader::loadFromFile(
         setError(error, "Could not open OBJ file: " + path.string());
         return false;
     }
-    return loadFromStream(file, output, error);
+    return loadFromStream(file, output, path.parent_path(), error);
 }
 
 bool ObjMeshLoader::loadFromStream(
     std::istream& input, Mesh& output, std::string* error) {
+    return loadFromStream(input, output, std::filesystem::current_path(), error);
+}
+
+bool ObjMeshLoader::loadFromStream(
+    std::istream& input, Mesh& output,
+    const std::filesystem::path& materialDirectory,
+    std::string* error) {
     Mesh parsed;
     std::vector<MeshVertex> positions;
     std::vector<std::array<float, 2>> texCoords;
     std::vector<std::array<float, 3>> normals;
     std::unordered_map<VertexKey, std::size_t, VertexKeyHash> vertexLookup;
+    std::vector<std::filesystem::path> materialLibraries;
+    std::vector<std::string> triangleMaterialNames;
+    std::string currentMaterialName;
     std::string line;
     std::size_t lineNumber = 0;
 
@@ -201,6 +386,18 @@ bool ObjMeshLoader::loadFromStream(
                 return false;
             }
             normals.push_back(normal);
+        } else if (kind == "mtllib") {
+            if (!parseMtlLibraryNames(row, materialLibraries, lineNumber, error)) {
+                return false;
+            }
+        } else if (kind == "usemtl") {
+            std::string name;
+            std::getline(row, name);
+            currentMaterialName = unquoteText(trimText(stripComment(name)));
+            if (currentMaterialName.empty()) {
+                setError(error, "Empty usemtl name at line " + std::to_string(lineNumber));
+                return false;
+            }
         } else if (kind == "f") {
             std::vector<std::size_t> face;
             std::string token;
@@ -224,10 +421,13 @@ bool ObjMeshLoader::loadFromStream(
             }
 
             for (std::size_t i = 1; i + 1 < face.size(); ++i) {
-                parsed.triangles.push_back({{face[0], face[i], face[i + 1]}});
+                MeshTriangle triangle;
+                triangle.indices = {face[0], face[i], face[i + 1]};
+                parsed.triangles.push_back(triangle);
+                triangleMaterialNames.push_back(currentMaterialName);
             }
         }
-        // Object/group/material declarations are intentionally ignored for now.
+        // Object and group declarations are intentionally ignored for now.
     }
 
     if (input.bad()) {
@@ -237,6 +437,23 @@ bool ObjMeshLoader::loadFromStream(
     if (positions.empty() || parsed.vertices.empty() || parsed.triangles.empty()) {
         setError(error, "OBJ contains no usable triangle geometry");
         return false;
+    }
+
+    const std::filesystem::path baseDirectory = materialDirectory.empty()
+        ? std::filesystem::current_path() : materialDirectory;
+    std::unordered_map<std::string, std::size_t> materialIndices;
+    for (const auto& library : materialLibraries) {
+        const std::filesystem::path libraryPath =
+            library.is_absolute() ? library : baseDirectory / library;
+        if (!loadMtlFile(libraryPath.lexically_normal(), parsed.materials, materialIndices, error)) {
+            return false;
+        }
+    }
+    for (std::size_t i = 0; i < triangleMaterialNames.size(); ++i) {
+        const std::string& name = triangleMaterialNames[i];
+        if (!name.empty()) {
+            parsed.triangles[i].materialIndex = ensureMaterial(name, parsed.materials, materialIndices);
+        }
     }
 
     output = std::move(parsed);

@@ -47,7 +47,7 @@ Keyboard input **G** requests a backend switch. The touch interface also has a t
 - `backend_switch_input` tests clearing active touch state and suppressing held keyboard movement until release during backend transitions.
 - `primitive_meshes` tests the procedural cube's vertex/triangle structure, UVs, normals, and index bounds.
 - `gpu_render_diagnostics` tests the human-readable labels for selected depth-color encoding, all depth-attachment fallback formats, scene-color format (including the SDR-linear sRGB formats and `R10G10B10A2_UNORM` HDR10 format), and MSAA sample count. It also tests depth-format selection priority and the no-supported-format result.
-- MTL material parsing and per-material texture selection are not implemented.
+- The OBJ loader now reads basic MTL metadata (`newmtl`, `Ka`, `Kd`, `Ks`, `Ns`, `d`, `Tr`, and plain-path `map_Kd`) and assigns material indices to individual triangles. Renderer-side material application, per-material texture selection, and GPU resource management remain unimplemented.
 - GPU PNG/JPEG/BMP texture loading is not implemented; the GPU texture input currently comes from the P3 PPM loader.
 - GPU wireframe rendering is implemented with a separate `SDL_GPU_FILLMODE_LINE` pipeline and retains depth testing. A shared CPU/GPU renderer interface is not implemented.
 - The iOS workflow now extracts and compiles all eight embedded MSL sources with Xcode's Metal command-line compiler and links a temporary Metal library. This catches source compilation errors but does not verify SDL_GPU runtime pipeline creation or device behavior.
@@ -190,3 +190,13 @@ This covers the depth-only and depth/stencil alternatives documented by SDL. The
 ## Latest reported physical-device SSR result — 2026-11-08
 
 The user reported a slight visual improvement after a revised SSR attempt, but also reported that the visible reflection range narrowed and reflections disappeared more easily. The reflection was not reported as completely absent. The exact IPA commit SHA was not recorded, so this is historical device feedback rather than validation of the current branch HEAD. Keep the issue open. For the next comparison, record the IPA commit SHA, hold the camera/scene constant, capture `ssr.log`, and compare DBG modes 1–4 with SSR enabled and disabled. Do not infer a shader root cause from this report alone.
+
+
+## OBJ/MTL metadata ingestion
+
+- `Mesh` stores parsed `MeshMaterial` metadata and each `MeshTriangle` stores a material index (or `MeshTriangle::noMaterial`).
+- `ObjMeshLoader` reads `mtllib` and `usemtl`. File-backed MTL library paths resolve relative to the OBJ file. The existing stream overload resolves libraries from the current working directory; callers requiring deterministic resolution can use the overload with an explicit material directory.
+- Supported MTL directives are `newmtl`, `Ka`, `Kd`, `Ks`, `Ns`, `d`, `Tr`, and plain-path `map_Kd`. Quoted paths containing spaces are accepted; `map_Kd` options are explicitly rejected in this stage. Other MTL directives are ignored. An undefined `usemtl` name is retained as a default-valued placeholder material.
+- A missing or malformed referenced MTL file fails the OBJ load transactionally; the existing output Mesh is not replaced.
+- This is metadata ingestion only. Current CPU/GPU renderers do not apply material colors or bind per-material `map_Kd` textures. GPU drawing continues to use its existing shared P3 PPM texture.
+- Regression coverage includes material-property parsing, `Tr` opacity conversion, quoted relative texture paths, face-to-material mapping, unresolved names, the no-material sentinel, and malformed MTL failure atomicity.

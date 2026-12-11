@@ -8,8 +8,9 @@
 
 namespace originalengine {
 
-// Loads Wavefront OBJ positions, optional texture coordinates/normals, and faces.
-// Polygon faces are triangulated; positive and negative indices are supported.
+// Loads Wavefront OBJ positions, optional texture coordinates/normals, faces,
+// and referenced MTL material metadata. File-backed paths resolve relative to
+// the OBJ and MTL files respectively.
 class ObjMeshLoader {
 public:
     [[nodiscard]] static bool loadFromFile(
@@ -17,6 +18,12 @@ public:
 
     [[nodiscard]] static bool loadFromStream(
         std::istream& input, Mesh& output, std::string* error = nullptr);
+
+    // Stream callers can provide the directory used to resolve mtllib paths.
+    [[nodiscard]] static bool loadFromStream(
+        std::istream& input, Mesh& output,
+        const std::filesystem::path& materialDirectory,
+        std::string* error = nullptr);
 };
 
 } // namespace originalengine

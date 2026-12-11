@@ -1,6 +1,9 @@
 #include "engine/ObjMeshLoader.hpp"
 
 #include <array>
+#include <filesystem>
+#include <fstream>
+#include <system_error>
 
 #include <cmath>
 #include <iostream>
@@ -90,6 +93,96 @@ int main() {
         std::cerr << "Invalid input should fail without replacing the output mesh.\n";
         return 1;
     }
+
+
+    if (mesh.triangles[0].materialIndex != originalengine::MeshTriangle::noMaterial) {
+        std::cerr << "Triangles without usemtl must keep the no-material sentinel.\n";
+        return 1;
+    }
+
+    const std::filesystem::path materialTestDirectory =
+        std::filesystem::temp_directory_path() / "GasolineEngineObjMtlTests";
+    std::error_code filesystemError;
+    std::filesystem::remove_all(materialTestDirectory, filesystemError);
+    filesystemError.clear();
+    std::filesystem::create_directories(materialTestDirectory / "textures", filesystemError);
+    if (filesystemError) {
+        std::cerr << "Could not create temporary OBJ/MTL test directory: "
+                  << filesystemError.message() << '\n';
+        return 1;
+    }
+    {
+        std::ofstream mtl(materialTestDirectory / "materials.mtl");
+        mtl << "newmtl Painted Metal\n"
+               "Ka 0.1 0.2 0.3\n"
+               "Kd 0.4 0.5 0.6\n"
+               "Ks 0.7 0.8 0.9\n"
+               "Ns 32\n"
+               "Tr 0.25\n"
+               "map_Kd \"textures/painted metal.ppm\"\n";
+    }
+    {
+        std::ofstream objFile(materialTestDirectory / "model.obj");
+        objFile << "mtllib materials.mtl\n"
+                   "v 0 0 0\n"
+                   "v 1 0 0\n"
+                   "v 1 1 0\n"
+                   "v 0 1 0\n"
+                   "usemtl Painted Metal\n"
+                   "f 1 2 3\n"
+                   "usemtl Missing Material\n"
+                   "f 1 3 4\n";
+    }
+
+    originalengine::Mesh materialMesh;
+    if (!originalengine::ObjMeshLoader::loadFromFile(
+            materialTestDirectory / "model.obj", materialMesh, &error)) {
+        std::cerr << "OBJ/MTL load failed: " << error << '\n';
+        return 1;
+    }
+    if (materialMesh.materials.size() != 2 ||
+        materialMesh.materials[0].name != "Painted Metal" ||
+        materialMesh.materials[1].name != "Missing Material" ||
+        materialMesh.triangles.size() != 2 ||
+        materialMesh.triangles[0].materialIndex != 0 ||
+        materialMesh.triangles[1].materialIndex != 1) {
+        std::cerr << "MTL definitions or per-triangle usemtl assignments were not preserved.\n";
+        return 1;
+    }
+    const auto& parsedMaterial = materialMesh.materials[0];
+    const auto expectedTexturePath =
+        (materialTestDirectory / "textures" / "painted metal.ppm").lexically_normal();
+    if (std::abs(parsedMaterial.ambient[0] - 0.1F) > 1.0e-6F ||
+        std::abs(parsedMaterial.diffuse[1] - 0.5F) > 1.0e-6F ||
+        std::abs(parsedMaterial.specular[2] - 0.9F) > 1.0e-6F ||
+        std::abs(parsedMaterial.shininess - 32.0F) > 1.0e-6F ||
+        std::abs(parsedMaterial.opacity - 0.75F) > 1.0e-6F ||
+        parsedMaterial.diffuseTexturePath != expectedTexturePath) {
+        std::cerr << "MTL color, shininess, transparency, or relative map_Kd path is incorrect.\n";
+        return 1;
+    }
+
+    const originalengine::Mesh preservedMaterialMesh = materialMesh;
+    {
+        std::ofstream badMtl(materialTestDirectory / "broken.mtl");
+        badMtl << "newmtl Broken\nKd 0.2 0.3\n";
+    }
+    {
+        std::ofstream badObj(materialTestDirectory / "broken.obj");
+        badObj << "mtllib broken.mtl\n"
+                  "v 0 0 0\nv 1 0 0\nv 0 1 0\n"
+                  "usemtl Broken\nf 1 2 3\n";
+    }
+    if (originalengine::ObjMeshLoader::loadFromFile(
+            materialTestDirectory / "broken.obj", materialMesh, &error) ||
+        materialMesh.vertices.size() != preservedMaterialMesh.vertices.size() ||
+        materialMesh.triangles.size() != preservedMaterialMesh.triangles.size() ||
+        materialMesh.materials.size() != preservedMaterialMesh.materials.size() ||
+        materialMesh.materials[0].name != preservedMaterialMesh.materials[0].name) {
+        std::cerr << "Malformed MTL data must fail without replacing the output mesh.\n";
+        return 1;
+    }
+    std::filesystem::remove_all(materialTestDirectory, filesystemError);
 
     std::cout << "OBJ mesh loader tests passed.\n";
     return 0;
