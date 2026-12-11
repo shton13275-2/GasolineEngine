@@ -98,7 +98,7 @@ GitHubには少なくとも次のブランチが存在する。
 - Transform（位置・回転・スケール）。
 - 表示/非表示、検索、削除。
 - Wavefront OBJローダー。
-- OBJの位置 `v`、UV `vt`、法線 `vn`、面 `f` に加え、`mtllib` / `usemtl` と基本MTLメタデータの読み込み。
+- OBJの位置 `v`、UV `vt`、法線 `vn`、面 `f` に加え、`mtllib` / `usemtl` と基本MTLメタデータの読み込み。三角形単位の `Kd` はCPU/GPU両描画に反映。
 - 多角形面の三角形分割。
 - 正/負インデックス。
 - 同じ位置でもUV/法線インデックスが異なる場合の頂点分離。
@@ -147,7 +147,7 @@ GitHubには少なくとも次のブランチが存在する。
 - SDL 3.2.10のshader resource binding規則に合わせ、fragment texture/sampler slot 0を使用する。
 
 ### 未実装・未確認
-- MTL基本メタデータ（`newmtl` / `Ka` / `Kd` / `Ks` / `Ns` / `d` / `Tr` / plain `map_Kd`）と三角形単位のmaterial割り当ては実装済み。CPU/GPU rendererによるmaterial反映、materialごとのtexture選択・GPU texture resource管理は未実装。
+- MTL基本メタデータ（`newmtl` / `Ka` / `Kd` / `Ks` / `Ns` / `d` / `Tr` / plain `map_Kd`）と三角形単位のmaterial割り当ては実装済み。三角形単位の `Kd` diffuse色は共通ヘルパー経由でCPU/GPU両レンダラーに適用する。その他のMTL shading properties、透明度、materialごとのtexture選択・GPU texture resource管理は未実装。
 - PNG/JPEG/BMPのGPU texture loader（現GPU loaderはP3 PPMのみ）。
 - mipmapは対応形式で生成し、非対応時は単一レベルへfallbackする。anisotropic filteringとnormal mapは未実装。
 - CPU/GPU共通Renderer API。GPU wireframeはSDL_GPUのline-fill pipelineで実装済み。
@@ -257,7 +257,7 @@ GitHubには少なくとも次のブランチが存在する。
 - GPU rendererはCPU rendererと同じ機能を持たない。
 - GPU mesh描画はOBJとプロシージャルメッシュを複数mesh rangeとして1組のvertex/index bufferへ格納し、SceneObjectごとにmesh rangeを選択して描画する。GPU wireframeは実装済み。GPU floor gridや全CPU描画機能の移植は未完了。
 - GPUの実行時mesh shaderはGpuRenderer.cpp内のMSL文字列。shaders/Metal内の別ファイルは実行時ロードしていない。
-- GPU texture samplingはP3 ASCII PPMに対応。現在はアップロード済みmeshで1つのP3テクスチャを共有する。PNG/JPEG/BMPのGPU upload、MTL material parser、materialごとの複数textureは未実装。
+- GPU texture samplingはP3 ASCII PPMに対応。現在はアップロード済みmeshで1つのP3テクスチャを共有する。三角形単位のMTL `Kd` は頂点カラー乗数として適用する。PNG/JPEG/BMPのGPU upload、MTLの `Ka` / `Ks` / `Ns` / 透明度の描画反映、materialごとの複数textureは未実装。
 - mipmap生成は対応形式で実装済み。normal mapとanisotropic filteringは未実装。
 - iOSの物理端末GPU/Metal検証はCIだけではできない。
 - AABB以外の本格的な物理・衝突は未実装。
@@ -279,7 +279,7 @@ GitHubには少なくとも次のブランチが存在する。
 4. 非均一スケールとOBJ vnの有無で法線表示を確認。
 
 ### P2 — GPU materialと品質向上
-1. MTLのKd/Ks/Nsとmaterialごとのtexture参照を追加。
+1. MTLのKdはCPU/GPU描画に反映済み。次はKa/Ks/Nsのlighting反映とmaterialごとのtexture参照を追加。
 2. PNG/JPEG等の画像形式を追加（既存依存関係とiOS bundleを確認して選定）。
 3. mipmap生成とanisotropic filteringを追加。
 4. normal mapとanisotropic filteringを検討。
@@ -1048,3 +1048,12 @@ GPU shadow target format fallback — 2026-11-03
 - Missing or malformed referenced MTL files fail the OBJ load without replacing the caller's existing Mesh. Regression coverage checks material values, `Tr` opacity conversion, relative texture path resolution, per-triangle assignment, unresolved material names, unassigned faces, and malformed MTL failure atomicity.
 - This stage does not apply MTL values in CPU/GPU rendering. Renderer shading, per-material texture binding, and per-material GPU resource management remain future work. The GPU path still uses the shared P3 PPM texture.
 - No local compiler/build ran in this GitHub-only session. The matching Actions run must be checked before describing the change as build-verified; no physical iPhone rendering is implied.
+
+
+## OBJ/MTL diffuse-color rendering — 2026-12-11
+
+- Added a shared `diffuseColorForTriangle` helper. It returns the triangle's MTL `Kd` value, clamps finite components to [0, 1], and falls back to white for unassigned or invalid material indices (and non-finite manually constructed values).
+- CPU rendering multiplies its existing per-instance base color by the triangle's `Kd` before applying the existing flat/Gouraud lighting and optional shared texture.
+- GPU mesh upload writes the same per-triangle `Kd` multiplier into the duplicated GPU vertices' color attribute; the existing fragment shader already multiplies sampled P3 PPM/vertex color by that attribute. This avoids adding draw calls or changing SDL_GPU texture binding in this stage.
+- Regression tests cover a parsed `Kd`, unresolved and unassigned material fallbacks, and clamping. The existing OBJ loader test target is reused.
+- `Ka`, `Ks`, `Ns`, `d` / `Tr` transparency, and per-material `map_Kd` texture selection/resource management are not applied by either renderer yet. The GPU still uses one shared P3 PPM texture. CI results must be checked against the commit containing this change; physical iPhone Metal rendering is not verified by CI.

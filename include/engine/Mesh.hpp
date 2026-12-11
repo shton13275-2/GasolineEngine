@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <filesystem>
 #include <limits>
@@ -53,5 +55,22 @@ struct Mesh {
         return vertices.empty() || triangles.empty();
     }
 };
+
+// Returns a triangle's MTL Kd value. Unassigned or invalid material indices
+// preserve the renderers' existing base color through a white multiplier.
+[[nodiscard]] inline std::array<float, 3> diffuseColorForTriangle(
+    const Mesh& mesh, const MeshTriangle& triangle) noexcept {
+    if (triangle.materialIndex >= mesh.materials.size()) {
+        return {1.0F, 1.0F, 1.0F};
+    }
+
+    const auto sanitize = [](float component) noexcept {
+        return std::isfinite(component)
+            ? std::clamp(component, 0.0F, 1.0F)
+            : 1.0F;
+    };
+    const auto& diffuse = mesh.materials[triangle.materialIndex].diffuse;
+    return {sanitize(diffuse[0]), sanitize(diffuse[1]), sanitize(diffuse[2])};
+}
 
 } // namespace originalengine

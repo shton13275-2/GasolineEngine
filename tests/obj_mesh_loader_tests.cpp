@@ -162,6 +162,33 @@ int main() {
         return 1;
     }
 
+    const auto parsedDiffuse = originalengine::diffuseColorForTriangle(
+        materialMesh, materialMesh.triangles[0]);
+    const auto unresolvedDiffuse = originalengine::diffuseColorForTriangle(
+        materialMesh, materialMesh.triangles[1]);
+    const auto unassignedDiffuse = originalengine::diffuseColorForTriangle(
+        mesh, mesh.triangles[0]);
+    if (std::abs(parsedDiffuse[0] - 0.4F) > 1.0e-6F ||
+        std::abs(parsedDiffuse[1] - 0.5F) > 1.0e-6F ||
+        std::abs(parsedDiffuse[2] - 0.6F) > 1.0e-6F ||
+        unresolvedDiffuse != std::array<float, 3>{1.0F, 1.0F, 1.0F} ||
+        unassignedDiffuse != std::array<float, 3>{1.0F, 1.0F, 1.0F}) {
+        std::cerr << "Per-triangle Kd selection or white fallback is incorrect.\n";
+        return 1;
+    }
+
+    originalengine::Mesh clampedMaterialMesh;
+    originalengine::MeshTriangle clampedTriangle;
+    clampedTriangle.materialIndex = 0;
+    clampedMaterialMesh.materials.emplace_back();
+    clampedMaterialMesh.materials[0].diffuse = {-0.25F, 0.35F, 1.4F};
+    const auto clampedDiffuse = originalengine::diffuseColorForTriangle(
+        clampedMaterialMesh, clampedTriangle);
+    if (clampedDiffuse != std::array<float, 3>{0.0F, 0.35F, 1.0F}) {
+        std::cerr << "MTL Kd values were not clamped to the renderer's supported range.\n";
+        return 1;
+    }
+
     const originalengine::Mesh preservedMaterialMesh = materialMesh;
     {
         std::ofstream badMtl(materialTestDirectory / "broken.mtl");

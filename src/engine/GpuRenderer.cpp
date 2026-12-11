@@ -965,6 +965,7 @@ bool buildGpuGeometry(const Mesh& mesh, std::vector<GpuVertex>& vertices,
         // partially textured fragments within one triangle.
         const bool triangleHasTexCoords = gpu_detail::triangleHasCompleteTexCoords(
             a.hasTexCoord, b.hasTexCoord, c.hasTexCoord);
+        const auto materialDiffuse = diffuseColorForTriangle(mesh, triangle);
         const MeshVertex* corners[3]{&a, &b, &c};
         for (const MeshVertex* corner : corners) {
             GpuVertex vertex{};
@@ -983,9 +984,9 @@ bool buildGpuGeometry(const Mesh& mesh, std::vector<GpuVertex>& vertices,
             }
             std::copy(std::begin(selectedNormal), std::end(selectedNormal),
                       std::begin(vertex.normal));
-            vertex.color[0] = 1.0F;
-            vertex.color[1] = 1.0F;
-            vertex.color[2] = 1.0F;
+            vertex.color[0] = materialDiffuse[0];
+            vertex.color[1] = materialDiffuse[1];
+            vertex.color[2] = materialDiffuse[2];
             vertex.uv[0] = triangleHasTexCoords ? corner->u : 0.0F;
             vertex.uv[1] = triangleHasTexCoords ? 1.0F - corner->v : 0.0F;
             vertex.hasTexCoord = triangleHasTexCoords ? 1.0F : 0.0F;

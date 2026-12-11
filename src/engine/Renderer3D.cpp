@@ -813,9 +813,16 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
                 const float intensity = 0.24F + 0.76F * std::clamp(diffuse, 0.0F, 1.0F);
 
                 TriangleToDraw item{};
-                const SDL_Color baseColor = instance.texturePath.empty()
+                const SDL_Color unmodifiedBaseColor = instance.texturePath.empty()
                     ? SDL_Color{18, 72, 112, 255}
                     : SDL_Color{72, 190, 238, 255};
+                const auto materialDiffuse = diffuseColorForTriangle(mesh, triangle);
+                const SDL_Color baseColor{
+                    static_cast<Uint8>(static_cast<float>(unmodifiedBaseColor.r) * materialDiffuse[0]),
+                    static_cast<Uint8>(static_cast<float>(unmodifiedBaseColor.g) * materialDiffuse[1]),
+                    static_cast<Uint8>(static_cast<float>(unmodifiedBaseColor.b) * materialDiffuse[2]),
+                    unmodifiedBaseColor.a
+                };
                 const SDL_Color flatColor{
                     static_cast<Uint8>(static_cast<float>(baseColor.r) * intensity),
                     static_cast<Uint8>(static_cast<float>(baseColor.g) * intensity),

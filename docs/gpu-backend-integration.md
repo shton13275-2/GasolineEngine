@@ -47,7 +47,7 @@ Keyboard input **G** requests a backend switch. The touch interface also has a t
 - `backend_switch_input` tests clearing active touch state and suppressing held keyboard movement until release during backend transitions.
 - `primitive_meshes` tests the procedural cube's vertex/triangle structure, UVs, normals, and index bounds.
 - `gpu_render_diagnostics` tests the human-readable labels for selected depth-color encoding, all depth-attachment fallback formats, scene-color format (including the SDR-linear sRGB formats and `R10G10B10A2_UNORM` HDR10 format), and MSAA sample count. It also tests depth-format selection priority and the no-supported-format result.
-- The OBJ loader now reads basic MTL metadata (`newmtl`, `Ka`, `Kd`, `Ks`, `Ns`, `d`, `Tr`, and plain-path `map_Kd`) and assigns material indices to individual triangles. Renderer-side material application, per-material texture selection, and GPU resource management remain unimplemented.
+- The OBJ loader reads basic MTL metadata and assigns a material index to each triangle. Both CPU and GPU renderers now apply per-triangle `Kd` as a diffuse base-color multiplier (clamped to [0, 1], white fallback). `Ka`, `Ks`, `Ns`, transparency, per-material texture selection, and GPU material texture resource management remain unimplemented.
 - GPU PNG/JPEG/BMP texture loading is not implemented; the GPU texture input currently comes from the P3 PPM loader.
 - GPU wireframe rendering is implemented with a separate `SDL_GPU_FILLMODE_LINE` pipeline and retains depth testing. A shared CPU/GPU renderer interface is not implemented.
 - The iOS workflow now extracts and compiles all eight embedded MSL sources with Xcode's Metal command-line compiler and links a temporary Metal library. This catches source compilation errors but does not verify SDL_GPU runtime pipeline creation or device behavior.
@@ -198,5 +198,14 @@ The user reported a slight visual improvement after a revised SSR attempt, but a
 - `ObjMeshLoader` reads `mtllib` and `usemtl`. File-backed MTL library paths resolve relative to the OBJ file. The existing stream overload resolves libraries from the current working directory; callers requiring deterministic resolution can use the overload with an explicit material directory.
 - Supported MTL directives are `newmtl`, `Ka`, `Kd`, `Ks`, `Ns`, `d`, `Tr`, and plain-path `map_Kd`. Quoted paths containing spaces are accepted; `map_Kd` options are explicitly rejected in this stage. Other MTL directives are ignored. An undefined `usemtl` name is retained as a default-valued placeholder material.
 - A missing or malformed referenced MTL file fails the OBJ load transactionally; the existing output Mesh is not replaced.
-- This is metadata ingestion only. Current CPU/GPU renderers do not apply material colors or bind per-material `map_Kd` textures. GPU drawing continues to use its existing shared P3 PPM texture.
+- Rendering applies each triangle's MTL `Kd` diffuse color as a base-color multiplier in both CPU and GPU paths. Components are clamped to [0, 1], and unassigned/invalid material indices use white. `Ka`, `Ks`, `Ns`, opacity, and per-material `map_Kd` texture binding remain metadata only. GPU drawing continues to use its existing shared P3 PPM texture.
 - Regression coverage includes material-property parsing, `Tr` opacity conversion, quoted relative texture paths, face-to-material mapping, unresolved names, the no-material sentinel, and malformed MTL failure atomicity.
+
+
+## OBJ/MTL diffuse-color rendering
+
+- `diffuseColorForTriangle` is the shared policy used by both renderers. It returns the triangle's `Kd` value, clamps finite components to [0, 1], and uses white when there is no valid material assignment.
+- CPU rendering multiplies its existing per-instance base color by this value before the current lighting and optional shared texture sampling.
+- GPU geometry conversion writes the same value to each duplicated vertex of the source triangle. The existing fragment shader multiplies the P3 PPM sample or untextured vertex color by the vertex color, so no additional GPU draw calls, bindings, or texture lifetime paths are introduced.
+- `obj_mesh_loader` regression tests cover parsed `Kd`, unresolved/unassigned material fallback, and clamping.
+- `Ka`, `Ks`, `Ns`, opacity, and per-material `map_Kd` texture resources remain future work. The current GPU path still binds one shared P3 PPM texture.
