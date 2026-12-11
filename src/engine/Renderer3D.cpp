@@ -806,29 +806,96 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
 
                 constexpr Vec3 lightDirection{0.35F, 0.75F, -0.55F};
                 constexpr float lightLength = 0.99624294F;
-                const float diffuse = std::abs(
-                    normal.x * lightDirection.x +
-                    normal.y * lightDirection.y +
-                    normal.z * lightDirection.z) / lightLength;
-                const float intensity = 0.24F + 0.76F * std::clamp(diffuse, 0.0F, 1.0F);
-
                 TriangleToDraw item{};
                 const SDL_Color unmodifiedBaseColor = instance.texturePath.empty()
                     ? SDL_Color{18, 72, 112, 255}
                     : SDL_Color{72, 190, 238, 255};
                 const auto materialDiffuse = diffuseColorForTriangle(mesh, triangle);
+                const auto materialShading = materialShadingForTriangle(mesh, triangle);
                 const SDL_Color baseColor{
                     static_cast<Uint8>(static_cast<float>(unmodifiedBaseColor.r) * materialDiffuse[0]),
                     static_cast<Uint8>(static_cast<float>(unmodifiedBaseColor.g) * materialDiffuse[1]),
                     static_cast<Uint8>(static_cast<float>(unmodifiedBaseColor.b) * materialDiffuse[2]),
                     unmodifiedBaseColor.a
                 };
-                const SDL_Color flatColor{
-                    static_cast<Uint8>(static_cast<float>(baseColor.r) * intensity),
-                    static_cast<Uint8>(static_cast<float>(baseColor.g) * intensity),
-                    static_cast<Uint8>(static_cast<float>(baseColor.b) * intensity),
-                    baseColor.a
+                const auto shadeMaterialColor = [&](const Vec3& shadingNormal,
+                                                    const Vec3& cameraSpacePosition) {
+                    const float diffuse = std::abs(
+                        shadingNormal.x * lightDirection.x +
+                        shadingNormal.y * lightDirection.y +
+                        shadingNormal.z * lightDirection.z) / lightLength;
+                    if (!materialShading.hasMaterial) {
+                        const float intensity =
+                            0.24F + 0.76F * std::clamp(diffuse, 0.0F, 1.0F);
+                        return SDL_Color{
+                            static_cast<Uint8>(static_cast<float>(baseColor.r) * intensity),
+                            static_cast<Uint8>(static_cast<float>(baseColor.g) * intensity),
+                            static_cast<Uint8>(static_cast<float>(baseColor.b) * intensity),
+                            baseColor.a
+                        };
+                    }
+
+                    Vec3 viewDirection{
+                        -cameraSpacePosition.x,
+                        -cameraSpacePosition.y,
+                        -cameraSpacePosition.z
+                    };
+                    const float viewLength = std::sqrt(
+                        viewDirection.x * viewDirection.x +
+                        viewDirection.y * viewDirection.y +
+                        viewDirection.z * viewDirection.z);
+                    if (viewLength > 1.0e-6F) {
+                        viewDirection.x /= viewLength;
+                        viewDirection.y /= viewLength;
+                        viewDirection.z /= viewLength;
+                    }
+                    Vec3 halfDirection{
+                        lightDirection.x + viewDirection.x,
+                        lightDirection.y + viewDirection.y,
+                        lightDirection.z + viewDirection.z
+                    };
+                    const float halfLength = std::sqrt(
+                        halfDirection.x * halfDirection.x +
+                        halfDirection.y * halfDirection.y +
+                        halfDirection.z * halfDirection.z);
+                    if (halfLength > 1.0e-6F) {
+                        halfDirection.x /= halfLength;
+                        halfDirection.y /= halfLength;
+                        halfDirection.z /= halfLength;
+                    }
+                    const float specularAlignment = std::clamp(
+                        shadingNormal.x * halfDirection.x +
+                        shadingNormal.y * halfDirection.y +
+                        shadingNormal.z * halfDirection.z,
+                        0.0F, 1.0F);
+                    const float specularAmount = std::pow(
+                        specularAlignment, std::max(materialShading.shininess, 1.0F));
+                    const float diffuseAmount =
+                        0.76F * std::clamp(diffuse, 0.0F, 1.0F);
+                    const auto shadeChannel = [&](Uint8 original, Uint8 diffuseBase,
+                                                   float ambient, float specular) {
+                        const float value =
+                            static_cast<float>(original) * ambient +
+                            static_cast<float>(diffuseBase) * diffuseAmount +
+                            255.0F * specular * specularAmount * 0.35F;
+                        return static_cast<Uint8>(std::clamp(value, 0.0F, 255.0F));
+                    };
+                    return SDL_Color{
+                        shadeChannel(unmodifiedBaseColor.r, baseColor.r,
+                                     materialShading.ambient[0], materialShading.specular[0]),
+                        shadeChannel(unmodifiedBaseColor.g, baseColor.g,
+                                     materialShading.ambient[1], materialShading.specular[1]),
+                        shadeChannel(unmodifiedBaseColor.b, baseColor.b,
+                                     materialShading.ambient[2], materialShading.specular[2]),
+                        baseColor.a
+                    };
                 };
+                const Vec3 flatPosition{
+                    (points[0].x + points[1].x + points[2].x) / 3.0F,
+                    (points[0].y + points[1].y + points[2].y) / 3.0F,
+                    (points[0].z + points[1].z + points[2].z) / 3.0F
+                };
+                const SDL_Color flatColor = shadeMaterialColor(normal, flatPosition);
 
                 // Use OBJ vn normals for Gouraud shading when the original triangle
                 // is fully in front of the near plane. Clipped triangles retain the
@@ -865,20 +932,7 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
                             vertexNormal.x /= vertexNormalLength;
                             vertexNormal.y /= vertexNormalLength;
                             vertexNormal.z /= vertexNormalLength;
-                            constexpr Vec3 vertexLightDirection{0.35F, 0.75F, -0.55F};
-                            constexpr float vertexLightLength = 0.99624294F;
-                            const float vertexDiffuse = std::abs(
-                                vertexNormal.x * vertexLightDirection.x +
-                                vertexNormal.y * vertexLightDirection.y +
-                                vertexNormal.z * vertexLightDirection.z) / vertexLightLength;
-                            const float vertexIntensity =
-                                0.24F + 0.76F * std::clamp(vertexDiffuse, 0.0F, 1.0F);
-                            vertexColor = {
-                                static_cast<Uint8>(static_cast<float>(baseColor.r) * vertexIntensity),
-                                static_cast<Uint8>(static_cast<float>(baseColor.g) * vertexIntensity),
-                                static_cast<Uint8>(static_cast<float>(baseColor.b) * vertexIntensity),
-                                baseColor.a
-                            };
+                            vertexColor = shadeMaterialColor(vertexNormal, points[corner]);
                         }
                     }
                     item.colors[corner] = vertexColor;

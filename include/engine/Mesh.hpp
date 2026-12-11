@@ -73,4 +73,47 @@ struct Mesh {
     return {sanitize(diffuse[0]), sanitize(diffuse[1]), sanitize(diffuse[2])};
 }
 
+struct MeshTriangleMaterialShading {
+    bool hasMaterial{false};
+    std::array<float, 3> ambient{0.0F, 0.0F, 0.0F};
+    std::array<float, 3> specular{0.0F, 0.0F, 0.0F};
+    float shininess{0.0F};
+};
+
+// Returns finite, bounded MTL shading inputs for one triangle. Missing
+// material assignments preserve the renderers' existing default path.
+[[nodiscard]] inline MeshTriangleMaterialShading materialShadingForTriangle(
+    const Mesh& mesh, const MeshTriangle& triangle) noexcept {
+    if (triangle.materialIndex >= mesh.materials.size()) {
+        return {};
+    }
+
+    const auto sanitizeColor = [](float component) noexcept {
+        return std::isfinite(component)
+            ? std::clamp(component, 0.0F, 1.0F)
+            : 0.0F;
+    };
+    const auto& material = mesh.materials[triangle.materialIndex];
+    MeshTriangleMaterialShading result;
+    result.hasMaterial = true;
+    for (std::size_t channel = 0; channel < 3; ++channel) {
+        result.ambient[channel] = sanitizeColor(material.ambient[channel]);
+        result.specular[channel] = sanitizeColor(material.specular[channel]);
+    }
+    result.shininess = std::isfinite(material.shininess)
+        ? std::clamp(material.shininess, 0.0F, 1000.0F)
+        : 0.0F;
+    return result;
+}
+
+// MTL Ns is a Phong exponent; this maps it monotonically to the GPU's GGX
+// perceptual roughness. It is an approximation, not an exact BRDF conversion.
+[[nodiscard]] inline float roughnessFromMtlShininess(float shininess) noexcept {
+    const float safeShininess = std::isfinite(shininess)
+        ? std::clamp(shininess, 0.0F, 1000.0F)
+        : 0.0F;
+    return std::clamp(
+        std::sqrt(2.0F / (safeShininess + 2.0F)), 0.045F, 1.0F);
+}
+
 } // namespace originalengine

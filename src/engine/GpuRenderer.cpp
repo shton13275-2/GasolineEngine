@@ -22,6 +22,10 @@ struct GpuVertex {
     float color[3];
     float uv[2];
     float hasTexCoord;
+    float ambient[3];
+    float specular[3];
+    float shininess;
+    float hasMaterial;
 };
 
 using Matrix4 = std::array<float, 16>;
@@ -55,12 +59,20 @@ struct VertexInput {
     float3 color [[attribute(2)]];
     float2 uv [[attribute(3)]];
     float hasTexCoord [[attribute(4)]];
+    float3 materialAmbient [[attribute(5)]];
+    float3 materialSpecular [[attribute(6)]];
+    float materialShininess [[attribute(7)]];
+    float hasMtlMaterial [[attribute(8)]];
 };
 
 struct VertexOutput {
     float4 position [[position]];
     float3 normal;
     float3 color;
+    float3 materialAmbient;
+    float3 materialSpecular;
+    float materialShininess;
+    float hasMtlMaterial;
     float2 uv;
     float hasTexCoord;
     float3 viewDirection;
@@ -96,6 +108,10 @@ vertex VertexOutput main_vertex(
     output.position = camera.mvp * float4(input.position, 1.0);
     output.normal = normalize((camera.normalMatrix * float4(input.normal, 0.0)).xyz);
     output.color = input.color;
+    output.materialAmbient = input.materialAmbient;
+    output.materialSpecular = input.materialSpecular;
+    output.materialShininess = input.materialShininess;
+    output.hasMtlMaterial = input.hasMtlMaterial;
     output.uv = input.uv;
     output.hasTexCoord = input.hasTexCoord;
     output.viewDirection = normalize(camera.cameraPosition.xyz - worldPosition.xyz);
@@ -120,6 +136,10 @@ struct VertexOutput {
     float4 position [[position]];
     float3 normal;
     float3 color;
+    float3 materialAmbient;
+    float3 materialSpecular;
+    float materialShininess;
+    float hasMtlMaterial;
     float2 uv;
     float hasTexCoord;
     float3 viewDirection;
@@ -161,11 +181,17 @@ fragment float4 main_fragment(
         : float3(0.12, 0.78, 1.0);
     const float3 albedo = sampledColor * cyanTint;
     const float metallic = clamp(input.materialMetallic, 0.0, 1.0);
-    const float roughness = clamp(input.materialRoughness, 0.045, 1.0);
+    const bool hasMtlMaterial = input.hasMtlMaterial > 0.5;
+    const float roughness = hasMtlMaterial
+        ? clamp(sqrt(2.0 / (max(input.materialShininess, 0.0) + 2.0)), 0.045, 1.0)
+        : clamp(input.materialRoughness, 0.045, 1.0);
     const float alpha = roughness * roughness;
     const float alphaSquared = alpha * alpha;
     const float3 viewDirection = normalize(input.viewDirection);
-    const float3 f0 = mix(float3(0.04), albedo, metallic);
+    const float3 materialF0 = hasMtlMaterial
+        ? clamp(input.materialSpecular, float3(0.0), float3(1.0))
+        : float3(0.04);
+    const float3 f0 = mix(materialF0, albedo, metallic);
 
     // Cook-Torrance BRDF with GGX normal distribution, Smith-Schlick
     // geometry, and Schlick Fresnel. Kept in one forward pass for mobile GPUs.
@@ -241,7 +267,9 @@ fragment float4 main_fragment(
         ? albedo * 1.35
         : (floorSurface ? albedo * 0.035 : float3(0.0));
     const float ambientStrength = floorSurface ? 0.16 : (emissiveSurface ? 0.08 : 0.12);
-    const float3 ambient = albedo * ambientStrength * (1.0 - metallic);
+    const float3 ambient = hasMtlMaterial
+        ? clamp(input.materialAmbient, float3(0.0), float3(1.0)) * ambientStrength
+        : albedo * ambientStrength * (1.0 - metallic);
 
     return float4(ambient + directionalContribution + pointContribution + emission, 1.0);
 }
@@ -966,6 +994,7 @@ bool buildGpuGeometry(const Mesh& mesh, std::vector<GpuVertex>& vertices,
         const bool triangleHasTexCoords = gpu_detail::triangleHasCompleteTexCoords(
             a.hasTexCoord, b.hasTexCoord, c.hasTexCoord);
         const auto materialDiffuse = diffuseColorForTriangle(mesh, triangle);
+        const auto materialShading = materialShadingForTriangle(mesh, triangle);
         const MeshVertex* corners[3]{&a, &b, &c};
         for (const MeshVertex* corner : corners) {
             GpuVertex vertex{};
@@ -987,6 +1016,12 @@ bool buildGpuGeometry(const Mesh& mesh, std::vector<GpuVertex>& vertices,
             vertex.color[0] = materialDiffuse[0];
             vertex.color[1] = materialDiffuse[1];
             vertex.color[2] = materialDiffuse[2];
+            std::copy(materialShading.ambient.begin(), materialShading.ambient.end(),
+                      std::begin(vertex.ambient));
+            std::copy(materialShading.specular.begin(), materialShading.specular.end(),
+                      std::begin(vertex.specular));
+            vertex.shininess = materialShading.shininess;
+            vertex.hasMaterial = materialShading.hasMaterial ? 1.0F : 0.0F;
             vertex.uv[0] = triangleHasTexCoords ? corner->u : 0.0F;
             vertex.uv[1] = triangleHasTexCoords ? 1.0F - corner->v : 0.0F;
             vertex.hasTexCoord = triangleHasTexCoords ? 1.0F : 0.0F;
@@ -1344,6 +1379,13 @@ bool GpuRenderer::initialize(SDL_Window* window, const std::vector<const Mesh*>&
         {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, static_cast<Uint32>(offsetof(GpuVertex, uv))},
         {4, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, static_cast<Uint32>(offsetof(GpuVertex, hasTexCoord))}
     };
+    const SDL_GPUVertexAttribute materialAttributes[]{
+        attributes[0], attributes[1], attributes[2], attributes[3], attributes[4],
+        {5, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, static_cast<Uint32>(offsetof(GpuVertex, ambient))},
+        {6, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, static_cast<Uint32>(offsetof(GpuVertex, specular))},
+        {7, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, static_cast<Uint32>(offsetof(GpuVertex, shininess))},
+        {8, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, static_cast<Uint32>(offsetof(GpuVertex, hasMaterial))}
+    };
 
     SDL_GPUColorTargetDescription colorTarget{};
     colorTarget.format = sceneColorFormat_;
@@ -1353,8 +1395,8 @@ bool GpuRenderer::initialize(SDL_Window* window, const std::vector<const Mesh*>&
     pipelineInfo.fragment_shader = fragmentShader;
     pipelineInfo.vertex_input_state.vertex_buffer_descriptions = &vertexBufferDescription;
     pipelineInfo.vertex_input_state.num_vertex_buffers = 1;
-    pipelineInfo.vertex_input_state.vertex_attributes = attributes;
-    pipelineInfo.vertex_input_state.num_vertex_attributes = 5;
+    pipelineInfo.vertex_input_state.vertex_attributes = materialAttributes;
+    pipelineInfo.vertex_input_state.num_vertex_attributes = 9;
     pipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
     pipelineInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;

@@ -189,6 +189,38 @@ int main() {
         return 1;
     }
 
+    const auto parsedShading = originalengine::materialShadingForTriangle(
+        materialMesh, materialMesh.triangles[0]);
+    const float expectedRoughness = std::sqrt(2.0F / 34.0F);
+    if (!parsedShading.hasMaterial ||
+        parsedShading.ambient != std::array<float, 3>{0.1F, 0.2F, 0.3F} ||
+        parsedShading.specular != std::array<float, 3>{0.7F, 0.8F, 0.9F} ||
+        std::abs(parsedShading.shininess - 32.0F) > 1.0e-6F ||
+        std::abs(originalengine::roughnessFromMtlShininess(parsedShading.shininess) -
+                 expectedRoughness) > 1.0e-6F) {
+        std::cerr << "MTL Ka/Ks/Ns values or the Ns-to-roughness mapping are incorrect.\n";
+        return 1;
+    }
+    const auto unassignedShading = originalengine::materialShadingForTriangle(
+        mesh, mesh.triangles[0]);
+    if (unassignedShading.hasMaterial) {
+        std::cerr << "Unassigned triangles must retain the renderer's default material path.\n";
+        return 1;
+    }
+
+    clampedMaterialMesh.materials[0].ambient = {-0.25F, 0.35F, 1.4F};
+    clampedMaterialMesh.materials[0].specular = {1.2F, -0.2F, 0.45F};
+    clampedMaterialMesh.materials[0].shininess = 1500.0F;
+    const auto clampedShading = originalengine::materialShadingForTriangle(
+        clampedMaterialMesh, clampedTriangle);
+    if (clampedShading.ambient != std::array<float, 3>{0.0F, 0.35F, 1.0F} ||
+        clampedShading.specular != std::array<float, 3>{1.0F, 0.0F, 0.45F} ||
+        clampedShading.shininess != 1000.0F ||
+        originalengine::roughnessFromMtlShininess(1500.0F) < 0.045F) {
+        std::cerr << "MTL Ka/Ks/Ns values were not bounded for renderer use.\n";
+        return 1;
+    }
+
     const originalengine::Mesh preservedMaterialMesh = materialMesh;
     {
         std::ofstream badMtl(materialTestDirectory / "broken.mtl");

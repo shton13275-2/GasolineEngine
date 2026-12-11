@@ -147,7 +147,7 @@ GitHubには少なくとも次のブランチが存在する。
 - SDL 3.2.10のshader resource binding規則に合わせ、fragment texture/sampler slot 0を使用する。
 
 ### 未実装・未確認
-- MTL基本メタデータ（`newmtl` / `Ka` / `Kd` / `Ks` / `Ns` / `d` / `Tr` / plain `map_Kd`）と三角形単位のmaterial割り当ては実装済み。三角形単位の `Kd` diffuse色は共通ヘルパー経由でCPU/GPU両レンダラーに適用する。その他のMTL shading properties、透明度、materialごとのtexture選択・GPU texture resource管理は未実装。
+- MTL基本メタデータ（`newmtl` / `Ka` / `Kd` / `Ks` / `Ns` / `d` / `Tr` / plain `map_Kd`）と三角形単位のmaterial割り当ては実装済み。`Kd` はCPU/GPU両描画に適用し、`Ka` / `Ks` / `Ns` もCPUのPhong近似とGPUのCook–Torrance経路に適用する。`Ns` からGGX roughnessへの変換は近似。透明度とmaterialごとのtexture選択・GPU texture resource管理は未実装。
 - PNG/JPEG/BMPのGPU texture loader（現GPU loaderはP3 PPMのみ）。
 - mipmapは対応形式で生成し、非対応時は単一レベルへfallbackする。anisotropic filteringとnormal mapは未実装。
 - CPU/GPU共通Renderer API。GPU wireframeはSDL_GPUのline-fill pipelineで実装済み。
@@ -257,7 +257,7 @@ GitHubには少なくとも次のブランチが存在する。
 - GPU rendererはCPU rendererと同じ機能を持たない。
 - GPU mesh描画はOBJとプロシージャルメッシュを複数mesh rangeとして1組のvertex/index bufferへ格納し、SceneObjectごとにmesh rangeを選択して描画する。GPU wireframeは実装済み。GPU floor gridや全CPU描画機能の移植は未完了。
 - GPUの実行時mesh shaderはGpuRenderer.cpp内のMSL文字列。shaders/Metal内の別ファイルは実行時ロードしていない。
-- GPU texture samplingはP3 ASCII PPMに対応。現在はアップロード済みmeshで1つのP3テクスチャを共有する。三角形単位のMTL `Kd` は頂点カラー乗数として適用する。PNG/JPEG/BMPのGPU upload、MTLの `Ka` / `Ks` / `Ns` / 透明度の描画反映、materialごとの複数textureは未実装。
+- GPU texture samplingはP3 ASCII PPMに対応。現在はアップロード済みmeshで1つのP3テクスチャを共有する。三角形単位のMTL `Kd` / `Ka` / `Ks` / `Ns` はGPU描画に反映する。PNG/JPEG/BMPのGPU upload、MTL透明度の描画反映、materialごとの複数textureは未実装。
 - mipmap生成は対応形式で実装済み。normal mapとanisotropic filteringは未実装。
 - iOSの物理端末GPU/Metal検証はCIだけではできない。
 - AABB以外の本格的な物理・衝突は未実装。
@@ -279,7 +279,7 @@ GitHubには少なくとも次のブランチが存在する。
 4. 非均一スケールとOBJ vnの有無で法線表示を確認。
 
 ### P2 — GPU materialと品質向上
-1. MTLのKdはCPU/GPU描画に反映済み。次はKa/Ks/Nsのlighting反映とmaterialごとのtexture参照を追加。
+1. MTLのKd/Ka/Ks/NsはCPU/GPU描画に反映済み。次は透明度の描画仕様とmaterialごとのmap_Kd texture参照を追加。
 2. PNG/JPEG等の画像形式を追加（既存依存関係とiOS bundleを確認して選定）。
 3. mipmap生成とanisotropic filteringを追加。
 4. normal mapとanisotropic filteringを検討。
@@ -1057,3 +1057,12 @@ GPU shadow target format fallback — 2026-11-03
 - GPU mesh upload writes the same per-triangle `Kd` multiplier into the duplicated GPU vertices' color attribute; the existing fragment shader already multiplies sampled P3 PPM/vertex color by that attribute. This avoids adding draw calls or changing SDL_GPU texture binding in this stage.
 - Regression tests cover a parsed `Kd`, unresolved and unassigned material fallbacks, and clamping. The existing OBJ loader test target is reused.
 - `Ka`, `Ks`, `Ns`, `d` / `Tr` transparency, and per-material `map_Kd` texture selection/resource management are not applied by either renderer yet. The GPU still uses one shared P3 PPM texture. CI results must be checked against the commit containing this change; physical iPhone Metal rendering is not verified by CI.
+
+
+## OBJ/MTL ambient and specular rendering — 2026-12-11
+
+- Added a shared per-triangle shading-data accessor for MTL `Ka`, `Ks`, and `Ns`. Color channels are finite-checked and clamped to [0, 1]; `Ns` is finite-checked and clamped to [0, 1000]. Triangles without a material retain the pre-existing renderer defaults.
+- CPU rendering applies `Ka` as an ambient-color term and `Ks`/`Ns` as a per-triangle Phong-style specular highlight. The existing CPU vertex-color modulation path is retained.
+- GPU geometry now carries the triangle's ambient color, specular color, shininess, and material-presence flag in dedicated vertex attributes. The MSL shader uses `Ks` as the specular F0 input and converts `Ns` to GGX perceptual roughness with `sqrt(2 / (Ns + 2))`, clamped to [0.045, 1]. This is an approximate mapping between Phong exponent and GGX roughness, not exact BRDF equivalence.
+- `obj_mesh_loader` regression tests cover parsed values, unassigned-material fallback, clamping, and the `Ns` conversion.
+- MTL opacity (`d` / `Tr`) and per-material `map_Kd` texture loading/binding remain metadata only. GPU still uses the shared P3 PPM texture. CI MSL compilation and IPA packaging must be checked against this commit; physical iPhone Metal rendering remains separate.

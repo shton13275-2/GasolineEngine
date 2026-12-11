@@ -47,7 +47,7 @@ Keyboard input **G** requests a backend switch. The touch interface also has a t
 - `backend_switch_input` tests clearing active touch state and suppressing held keyboard movement until release during backend transitions.
 - `primitive_meshes` tests the procedural cube's vertex/triangle structure, UVs, normals, and index bounds.
 - `gpu_render_diagnostics` tests the human-readable labels for selected depth-color encoding, all depth-attachment fallback formats, scene-color format (including the SDR-linear sRGB formats and `R10G10B10A2_UNORM` HDR10 format), and MSAA sample count. It also tests depth-format selection priority and the no-supported-format result.
-- The OBJ loader reads basic MTL metadata and assigns a material index to each triangle. Both CPU and GPU renderers now apply per-triangle `Kd` as a diffuse base-color multiplier (clamped to [0, 1], white fallback). `Ka`, `Ks`, `Ns`, transparency, per-material texture selection, and GPU material texture resource management remain unimplemented.
+- The OBJ loader reads basic MTL metadata and assigns a material index to each triangle. Both renderers apply per-triangle `Kd`; CPU shading additionally uses `Ka` for ambient color and `Ks`/`Ns` for a Phong-style specular approximation. The GPU shader uses `Ka` as ambient color, `Ks` as specular F0, and maps `Ns` to GGX roughness with the documented approximation `sqrt(2 / (Ns + 2))`. Unassigned triangles retain existing defaults. Opacity, per-material texture selection, and GPU material texture resource management remain unimplemented.
 - GPU PNG/JPEG/BMP texture loading is not implemented; the GPU texture input currently comes from the P3 PPM loader.
 - GPU wireframe rendering is implemented with a separate `SDL_GPU_FILLMODE_LINE` pipeline and retains depth testing. A shared CPU/GPU renderer interface is not implemented.
 - The iOS workflow now extracts and compiles all eight embedded MSL sources with Xcode's Metal command-line compiler and links a temporary Metal library. This catches source compilation errors but does not verify SDL_GPU runtime pipeline creation or device behavior.
@@ -209,3 +209,11 @@ The user reported a slight visual improvement after a revised SSR attempt, but a
 - GPU geometry conversion writes the same value to each duplicated vertex of the source triangle. The existing fragment shader multiplies the P3 PPM sample or untextured vertex color by the vertex color, so no additional GPU draw calls, bindings, or texture lifetime paths are introduced.
 - `obj_mesh_loader` regression tests cover parsed `Kd`, unresolved/unassigned material fallback, and clamping.
 - `Ka`, `Ks`, `Ns`, opacity, and per-material `map_Kd` texture resources remain future work. The current GPU path still binds one shared P3 PPM texture.
+
+
+## OBJ/MTL ambient and specular properties
+
+- The common mesh helper returns finite, bounded per-triangle `Ka`, `Ks`, and `Ns` values. Triangles with no valid material assignment keep the renderer's existing default path.
+- CPU uses a Phong-style specular highlight driven by `Ks` and `Ns`, plus `Ka` as an ambient-color term. This is constrained by the existing SDL_RenderGeometry vertex-color modulation path; material-specific texture sampling is not part of this stage.
+- GPU vertex upload adds constant-per-triangle ambient/specular/shininess attributes. MSL feeds `Ks` into the Cook–Torrance Fresnel F0 and converts `Ns` into GGX perceptual roughness using `sqrt(2 / (Ns + 2))`. That conversion is an approximation between Phong exponent and GGX roughness.
+- This stage does not apply MTL opacity or bind each `map_Kd`; GPU still samples its shared P3 PPM texture. Runtime Metal pipeline creation and rendered appearance still require physical-device verification.
