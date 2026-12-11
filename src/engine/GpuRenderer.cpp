@@ -1,16 +1,21 @@
 #include "engine/GpuRenderer.hpp"
 #include "engine/GpuGeometryRules.hpp"
 #include "engine/TouchOverlay.hpp"
+#include "engine/PpmImageLoader.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <iterator>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace originalengine {
@@ -26,6 +31,12 @@ struct GpuVertex {
     float specular[3];
     float shininess;
     float hasMaterial;
+};
+
+struct GeometryMaterialRange {
+    Uint32 firstIndex{0};
+    Uint32 indexCount{0};
+    std::size_t materialIndex{MeshTriangle::noMaterial};
 };
 
 using Matrix4 = std::array<float, 16>;
@@ -945,7 +956,9 @@ Matrix4 projectionMatrix(float aspectRatio) {
 }
 
 bool buildGpuGeometry(const Mesh& mesh, std::vector<GpuVertex>& vertices,
-                      std::vector<std::uint32_t>& indices, std::string& error) {
+                      std::vector<std::uint32_t>& indices,
+                      std::vector<GeometryMaterialRange>& materialRanges,
+                      std::string& error) {
     if (mesh.empty()) {
         error = "Cannot upload an empty mesh";
         return false;
@@ -953,6 +966,7 @@ bool buildGpuGeometry(const Mesh& mesh, std::vector<GpuVertex>& vertices,
 
     vertices.clear();
     indices.clear();
+    materialRanges.clear();
     if (mesh.triangles.size() > std::numeric_limits<std::uint32_t>::max() / 3U) {
         error = "Mesh has too many triangle indices for SDL_GPU";
         return false;
@@ -995,6 +1009,7 @@ bool buildGpuGeometry(const Mesh& mesh, std::vector<GpuVertex>& vertices,
             a.hasTexCoord, b.hasTexCoord, c.hasTexCoord);
         const auto materialDiffuse = diffuseColorForTriangle(mesh, triangle);
         const auto materialShading = materialShadingForTriangle(mesh, triangle);
+        const Uint32 triangleFirstIndex = static_cast<Uint32>(indices.size());
         const MeshVertex* corners[3]{&a, &b, &c};
         for (const MeshVertex* corner : corners) {
             GpuVertex vertex{};
@@ -1028,6 +1043,18 @@ bool buildGpuGeometry(const Mesh& mesh, std::vector<GpuVertex>& vertices,
             const auto index = static_cast<std::uint32_t>(vertices.size());
             vertices.push_back(vertex);
             indices.push_back(index);
+        }
+
+        const std::size_t assignedMaterial =
+            triangle.materialIndex < mesh.materials.size()
+                ? triangle.materialIndex : MeshTriangle::noMaterial;
+        if (!materialRanges.empty() &&
+            materialRanges.back().materialIndex == assignedMaterial &&
+            materialRanges.back().firstIndex + materialRanges.back().indexCount ==
+                triangleFirstIndex) {
+            materialRanges.back().indexCount += 3U;
+        } else {
+            materialRanges.push_back({triangleFirstIndex, 3U, assignedMaterial});
         }
     }
 
@@ -1094,6 +1121,182 @@ bool uploadBuffer(SDL_GPUDevice* device, SDL_GPUBuffer* destination,
     return true;
 }
 
+bool loadGpuTextureImage(
+    const std::filesystem::path& path, RgbaImage& output, std::string& error) {
+    std::string extension = path.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+        [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
+    if (extension == ".ppm" || extension == ".pnm") {
+        return PpmImageLoader::loadFromFile(path, output, &error);
+    }
+    if (extension != ".bmp") {
+        error = "Unsupported map_Kd image format (GPU supports P3 PPM and BMP): " +
+                path.string();
+        return false;
+    }
+
+    SDL_Surface* loaded = SDL_LoadBMP(path.string().c_str());
+    if (loaded == nullptr) {
+        error = "SDL_LoadBMP failed for " + path.string() + ": " + SDL_GetError();
+        return false;
+    }
+    SDL_Surface* converted = SDL_ConvertSurface(loaded, SDL_PIXELFORMAT_RGBA32);
+    SDL_DestroySurface(loaded);
+    if (converted == nullptr) {
+        error = "SDL_ConvertSurface failed for " + path.string() + ": " + SDL_GetError();
+        return false;
+    }
+    if (converted->w <= 0 || converted->h <= 0 ||
+        converted->w > 16384 || converted->h > 16384 ||
+        converted->pitch < converted->w * 4) {
+        SDL_DestroySurface(converted);
+        error = "BMP dimensions or row pitch are outside the supported range: " + path.string();
+        return false;
+    }
+    const std::uint64_t pixelCount =
+        static_cast<std::uint64_t>(converted->w) *
+        static_cast<std::uint64_t>(converted->h);
+    if (pixelCount > 16ULL * 1024ULL * 1024ULL ||
+        pixelCount > std::numeric_limits<std::uint32_t>::max() / 4U) {
+        SDL_DestroySurface(converted);
+        error = "BMP image is too large for a GPU texture upload: " + path.string();
+        return false;
+    }
+
+    RgbaImage decoded;
+    decoded.width = static_cast<Uint32>(converted->w);
+    decoded.height = static_cast<Uint32>(converted->h);
+    decoded.pixels.resize(static_cast<std::size_t>(pixelCount) * 4U);
+    const auto* source = static_cast<const Uint8*>(converted->pixels);
+    for (int y = 0; y < converted->h; ++y) {
+        const auto* sourceRow = source + static_cast<std::size_t>(y) *
+            static_cast<std::size_t>(converted->pitch);
+        auto* destinationRow = decoded.pixels.data() + static_cast<std::size_t>(y) *
+            static_cast<std::size_t>(converted->w) * 4U;
+        std::copy_n(sourceRow, static_cast<std::size_t>(converted->w) * 4U,
+                    destinationRow);
+    }
+    SDL_DestroySurface(converted);
+    if (!decoded.hasValidRgba8Data()) {
+        error = "Decoded BMP does not contain valid RGBA8 data: " + path.string();
+        return false;
+    }
+    output = std::move(decoded);
+    error.clear();
+    return true;
+}
+
+bool createGpuTextureResource(
+    SDL_GPUDevice* device, const RgbaImage& image,
+    SDL_GPUTexture*& outputTexture, SDL_GPUSampler*& outputSampler,
+    std::string& error) {
+    outputTexture = nullptr;
+    outputSampler = nullptr;
+    if (device == nullptr || !image.hasValidRgba8Data()) {
+        error = "Cannot upload an invalid RGBA8 image to SDL_GPU";
+        return false;
+    }
+
+    SDL_GPUTextureCreateInfo textureInfo{};
+    textureInfo.type = SDL_GPU_TEXTURETYPE_2D;
+    textureInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    textureInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    textureInfo.width = image.width;
+    textureInfo.height = image.height;
+    textureInfo.layer_count_or_depth = 1;
+    textureInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
+
+    Uint32 mipLevels = 1;
+    for (Uint32 dimension = std::max(image.width, image.height);
+         dimension > 1; dimension /= 2) ++mipLevels;
+    const SDL_GPUTextureUsageFlags mipmapUsage =
+        SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+    const bool supportsMipmaps = SDL_GPUTextureSupportsFormat(
+        device, textureInfo.format, textureInfo.type, mipmapUsage);
+    textureInfo.usage = supportsMipmaps ? mipmapUsage : SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    textureInfo.num_levels = supportsMipmaps ? mipLevels : 1U;
+
+    SDL_GPUTexture* texture = SDL_CreateGPUTexture(device, &textureInfo);
+    if (texture == nullptr) {
+        error = std::string("SDL_CreateGPUTexture(map_Kd) failed: ") + SDL_GetError();
+        return false;
+    }
+    const auto releaseTexture = [&]() { SDL_ReleaseGPUTexture(device, texture); };
+
+    SDL_GPUTransferBufferCreateInfo transferInfo{};
+    transferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    transferInfo.size = static_cast<Uint32>(image.pixels.size());
+    SDL_GPUTransferBuffer* transfer = SDL_CreateGPUTransferBuffer(device, &transferInfo);
+    if (transfer == nullptr) {
+        error = std::string("SDL_CreateGPUTransferBuffer(map_Kd) failed: ") + SDL_GetError();
+        releaseTexture();
+        return false;
+    }
+    void* mapped = SDL_MapGPUTransferBuffer(device, transfer, false);
+    if (mapped == nullptr) {
+        error = std::string("SDL_MapGPUTransferBuffer(map_Kd) failed: ") + SDL_GetError();
+        SDL_ReleaseGPUTransferBuffer(device, transfer);
+        releaseTexture();
+        return false;
+    }
+    std::memcpy(mapped, image.pixels.data(), image.pixels.size());
+    SDL_UnmapGPUTransferBuffer(device, transfer);
+
+    SDL_GPUCommandBuffer* commandBuffer = SDL_AcquireGPUCommandBuffer(device);
+    if (commandBuffer == nullptr) {
+        error = std::string("SDL_AcquireGPUCommandBuffer(map_Kd) failed: ") + SDL_GetError();
+        SDL_ReleaseGPUTransferBuffer(device, transfer);
+        releaseTexture();
+        return false;
+    }
+    SDL_GPUCopyPass* copyPass = SDL_BeginGPUCopyPass(commandBuffer);
+    if (copyPass == nullptr) {
+        error = std::string("SDL_BeginGPUCopyPass(map_Kd) failed: ") + SDL_GetError();
+        (void)SDL_CancelGPUCommandBuffer(commandBuffer);
+        SDL_ReleaseGPUTransferBuffer(device, transfer);
+        releaseTexture();
+        return false;
+    }
+    SDL_GPUTextureTransferInfo source{};
+    source.transfer_buffer = transfer;
+    source.pixels_per_row = image.width;
+    source.rows_per_layer = image.height;
+    SDL_GPUTextureRegion destination{};
+    destination.texture = texture;
+    destination.w = image.width;
+    destination.h = image.height;
+    destination.d = 1;
+    SDL_UploadToGPUTexture(copyPass, &source, &destination, false);
+    SDL_EndGPUCopyPass(copyPass);
+    if (supportsMipmaps) SDL_GenerateMipmapsForGPUTexture(commandBuffer, texture);
+    if (!SDL_SubmitGPUCommandBuffer(commandBuffer)) {
+        error = std::string("SDL_SubmitGPUCommandBuffer(map_Kd) failed: ") + SDL_GetError();
+        SDL_ReleaseGPUTransferBuffer(device, transfer);
+        releaseTexture();
+        return false;
+    }
+    SDL_ReleaseGPUTransferBuffer(device, transfer);
+
+    SDL_GPUSamplerCreateInfo samplerInfo{};
+    samplerInfo.min_filter = SDL_GPU_FILTER_LINEAR;
+    samplerInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
+    samplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+    samplerInfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    samplerInfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    samplerInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    samplerInfo.max_lod = static_cast<float>(textureInfo.num_levels - 1U);
+    SDL_GPUSampler* sampler = SDL_CreateGPUSampler(device, &samplerInfo);
+    if (sampler == nullptr) {
+        error = std::string("SDL_CreateGPUSampler(map_Kd) failed: ") + SDL_GetError();
+        releaseTexture();
+        return false;
+    }
+    outputTexture = texture;
+    outputSampler = sampler;
+    error.clear();
+    return true;
+}
+
 } // namespace
 
 GpuRenderer::~GpuRenderer() {
@@ -1117,17 +1320,51 @@ bool GpuRenderer::initialize(SDL_Window* window, const std::vector<const Mesh*>&
         return false;
     }
 
-    std::vector<GpuVertex> vertices;
-    std::vector<std::uint32_t> indices;
-    meshRanges_.clear();
+    if (!texture.hasValidRgba8Data()) {
+        lastError_ =
+            "GPU texture must contain exactly width * height * 4 RGBA8 bytes "
+            "within SDL_GPU transfer buffer size limits";
+        return false;
+    }
+
+    std::unordered_map<std::string, Uint32> materialTextureIndices;
+    std::vector<RgbaImage> materialTextureImages;
     for (const Mesh* mesh : meshes) {
         if (mesh == nullptr) {
             lastError_ = "GPU mesh list contains a null mesh";
             return false;
         }
+        for (const MeshTriangle& triangle : mesh->triangles) {
+            const std::filesystem::path* texturePath =
+                diffuseTexturePathForTriangle(*mesh, triangle);
+            if (texturePath == nullptr) continue;
+            const std::string key = texturePath->lexically_normal().string();
+            if (materialTextureIndices.contains(key)) continue;
+            if (materialTextureImages.size() >=
+                static_cast<std::size_t>(std::numeric_limits<Uint32>::max() - 1U)) {
+                lastError_ = "Mesh references too many distinct map_Kd textures";
+                return false;
+            }
+            RgbaImage image;
+            std::string imageError;
+            if (!loadGpuTextureImage(*texturePath, image, imageError)) {
+                lastError_ = "Could not load MTL map_Kd texture '" + key + "': " + imageError;
+                return false;
+            }
+            const Uint32 index = static_cast<Uint32>(materialTextureImages.size()) + 1U;
+            materialTextureIndices.emplace(key, index);
+            materialTextureImages.push_back(std::move(image));
+        }
+    }
+
+    std::vector<GpuVertex> vertices;
+    std::vector<std::uint32_t> indices;
+    meshRanges_.clear();
+    for (const Mesh* mesh : meshes) {
         std::vector<GpuVertex> meshVertices;
         std::vector<std::uint32_t> meshIndices;
-        if (!buildGpuGeometry(*mesh, meshVertices, meshIndices, lastError_)) {
+        std::vector<GeometryMaterialRange> geometryRanges;
+        if (!buildGpuGeometry(*mesh, meshVertices, meshIndices, geometryRanges, lastError_)) {
             return false;
         }
         if (vertices.size() > std::numeric_limits<Uint32>::max() / sizeof(GpuVertex) -
@@ -1137,7 +1374,7 @@ bool GpuRenderer::initialize(SDL_Window* window, const std::vector<const Mesh*>&
             lastError_ = "Combined GPU mesh buffers exceed SDL_GPU buffer size limits";
             return false;
         }
-        const auto firstIndex = static_cast<Uint32>(indices.size());
+        const Uint32 firstIndex = static_cast<Uint32>(indices.size());
         const auto baseVertex = static_cast<std::uint32_t>(vertices.size());
         for (const std::uint32_t index : meshIndices) {
             if (index > std::numeric_limits<std::uint32_t>::max() - baseVertex) {
@@ -1147,13 +1384,29 @@ bool GpuRenderer::initialize(SDL_Window* window, const std::vector<const Mesh*>&
             indices.push_back(index + baseVertex);
         }
         vertices.insert(vertices.end(), meshVertices.begin(), meshVertices.end());
-        meshRanges_.push_back({firstIndex, static_cast<Uint32>(meshIndices.size())});
-    }
-    if (!texture.hasValidRgba8Data()) {
-        lastError_ =
-            "GPU texture must contain exactly width * height * 4 RGBA8 bytes "
-            "within SDL_GPU transfer buffer size limits";
-        return false;
+
+        MeshRange meshRange;
+        meshRange.firstIndex = firstIndex;
+        meshRange.indexCount = static_cast<Uint32>(meshIndices.size());
+        for (const GeometryMaterialRange& sourceRange : geometryRanges) {
+            Uint32 textureIndex = 0;
+            if (sourceRange.materialIndex < mesh->materials.size()) {
+                const auto& path = mesh->materials[sourceRange.materialIndex].diffuseTexturePath;
+                if (!path.empty()) {
+                    const std::string key = path.lexically_normal().string();
+                    const auto found = materialTextureIndices.find(key);
+                    if (found == materialTextureIndices.end()) {
+                        lastError_ = "Internal map_Kd texture assignment was not resolved: " + key;
+                        return false;
+                    }
+                    textureIndex = found->second;
+                }
+            }
+            meshRange.materialRanges.push_back({
+                firstIndex + sourceRange.firstIndex, sourceRange.indexCount, textureIndex
+            });
+        }
+        meshRanges_.push_back(std::move(meshRange));
     }
 
     device_ = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL, false, nullptr);
@@ -1232,110 +1485,21 @@ bool GpuRenderer::initialize(SDL_Window* window, const std::vector<const Mesh*>&
         return false;
     }
 
-    SDL_GPUTextureCreateInfo textureInfo{};
-    textureInfo.type = SDL_GPU_TEXTURETYPE_2D;
-    textureInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-    textureInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    textureInfo.width = texture.width;
-    textureInfo.height = texture.height;
-    textureInfo.layer_count_or_depth = 1;
-
-    // Mipmaps reduce aliasing and shimmering when the texture is viewed at a distance.
-    Uint32 mipLevels = 1;
-    for (Uint32 dimension = std::max(texture.width, texture.height);
-         dimension > 1; dimension /= 2) {
-        ++mipLevels;
-    }
-    const SDL_GPUTextureUsageFlags mipmapUsage =
-        SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-    const bool supportsMipmaps = SDL_GPUTextureSupportsFormat(
-        device_, textureInfo.format, textureInfo.type, mipmapUsage);
-    if (supportsMipmaps) {
-        textureInfo.usage = mipmapUsage;
-        textureInfo.num_levels = mipLevels;
-    } else {
-        textureInfo.num_levels = 1;
-        std::fprintf(stderr,
-            "[OriginalEngine] GPU format does not support render-target mipmaps; using base level only.\n");
-    }
-    textureInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
-    colorTexture_ = SDL_CreateGPUTexture(device_, &textureInfo);
-    if (colorTexture_ == nullptr) {
-        setError("SDL_CreateGPUTexture(color)");
+    if (!createGpuTextureResource(
+            device_, texture, colorTexture_, colorSampler_, lastError_)) {
         shutdown();
         return false;
     }
-
-    SDL_GPUTransferBufferCreateInfo textureTransferInfo{};
-    textureTransferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    textureTransferInfo.size = static_cast<Uint32>(texture.pixels.size());
-    SDL_GPUTransferBuffer* textureTransfer =
-        SDL_CreateGPUTransferBuffer(device_, &textureTransferInfo);
-    if (textureTransfer == nullptr) {
-        setError("SDL_CreateGPUTransferBuffer(texture)");
-        shutdown();
-        return false;
-    }
-    void* textureMapped = SDL_MapGPUTransferBuffer(device_, textureTransfer, false);
-    if (textureMapped == nullptr) {
-        setError("SDL_MapGPUTransferBuffer(texture)");
-        SDL_ReleaseGPUTransferBuffer(device_, textureTransfer);
-        shutdown();
-        return false;
-    }
-    std::memcpy(textureMapped, texture.pixels.data(), texture.pixels.size());
-    SDL_UnmapGPUTransferBuffer(device_, textureTransfer);
-
-    SDL_GPUCommandBuffer* textureCommandBuffer = SDL_AcquireGPUCommandBuffer(device_);
-    if (textureCommandBuffer == nullptr) {
-        setError("SDL_AcquireGPUCommandBuffer(texture)");
-        SDL_ReleaseGPUTransferBuffer(device_, textureTransfer);
-        shutdown();
-        return false;
-    }
-    SDL_GPUCopyPass* textureCopyPass = SDL_BeginGPUCopyPass(textureCommandBuffer);
-    if (textureCopyPass == nullptr) {
-        setError("SDL_BeginGPUCopyPass(texture)");
-        (void)SDL_CancelGPUCommandBuffer(textureCommandBuffer);
-        SDL_ReleaseGPUTransferBuffer(device_, textureTransfer);
-        shutdown();
-        return false;
-    }
-    SDL_GPUTextureTransferInfo textureSource{};
-    textureSource.transfer_buffer = textureTransfer;
-    textureSource.pixels_per_row = texture.width;
-    textureSource.rows_per_layer = texture.height;
-    SDL_GPUTextureRegion textureDestination{};
-    textureDestination.texture = colorTexture_;
-    textureDestination.w = texture.width;
-    textureDestination.h = texture.height;
-    textureDestination.d = 1;
-    SDL_UploadToGPUTexture(textureCopyPass, &textureSource, &textureDestination, false);
-    SDL_EndGPUCopyPass(textureCopyPass);
-    if (supportsMipmaps) {
-        SDL_GenerateMipmapsForGPUTexture(textureCommandBuffer, colorTexture_);
-    }
-    if (!SDL_SubmitGPUCommandBuffer(textureCommandBuffer)) {
-        setError("SDL_SubmitGPUCommandBuffer(texture upload)");
-        SDL_ReleaseGPUTransferBuffer(device_, textureTransfer);
-        shutdown();
-        return false;
-    }
-    SDL_ReleaseGPUTransferBuffer(device_, textureTransfer);
-
-    SDL_GPUSamplerCreateInfo samplerInfo{};
-    samplerInfo.min_filter = SDL_GPU_FILTER_LINEAR;
-    samplerInfo.mag_filter = SDL_GPU_FILTER_LINEAR;
-    samplerInfo.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
-    samplerInfo.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
-    samplerInfo.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
-    samplerInfo.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
-    samplerInfo.max_lod = static_cast<float>(textureInfo.num_levels - 1U);
-    colorSampler_ = SDL_CreateGPUSampler(device_, &samplerInfo);
-    if (colorSampler_ == nullptr) {
-        setError("SDL_CreateGPUSampler");
-        shutdown();
-        return false;
+    materialTextures_.reserve(materialTextureImages.size());
+    for (const RgbaImage& image : materialTextureImages) {
+        SDL_GPUTexture* materialTexture = nullptr;
+        SDL_GPUSampler* materialSampler = nullptr;
+        if (!createGpuTextureResource(
+                device_, image, materialTexture, materialSampler, lastError_)) {
+            shutdown();
+            return false;
+        }
+        materialTextures_.push_back({materialTexture, materialSampler});
     }
 
     SDL_GPUShaderCreateInfo vertexInfo{};
@@ -1908,7 +2072,6 @@ bool GpuRenderer::renderFrame(
 
     const SDL_GPUBufferBinding vertexBinding{vertexBuffer_, 0};
     const SDL_GPUBufferBinding indexBinding{indexBuffer_, 0};
-    const SDL_GPUTextureSamplerBinding colorBinding{colorTexture_, colorSampler_};
     const Matrix4 view = viewMatrix(camera);
     const Matrix4 projection = projectionMatrix(
         static_cast<float>(width) / static_cast<float>(height));
@@ -2019,7 +2182,6 @@ bool GpuRenderer::renderFrame(
     SDL_BindGPUGraphicsPipeline(pass, wireframe ? wireframePipeline_ : pipeline_);
     SDL_BindGPUVertexBuffers(pass, 0, &vertexBinding, 1);
     SDL_BindGPUIndexBuffer(pass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-    SDL_BindGPUFragmentSamplers(pass, 0, &colorBinding, 1);
     if (shadowMappingEnabled_) {
         const SDL_GPUTextureSamplerBinding shadowBinding{shadowColorTexture_, shadowSampler_};
         SDL_BindGPUFragmentSamplers(pass, 1, &shadowBinding, 1);
@@ -2065,7 +2227,26 @@ bool GpuRenderer::renderFrame(
         SDL_PushGPUVertexUniformData(commandBuffer, 0, &constants,
                                      static_cast<Uint32>(sizeof(constants)));
         const MeshRange& range = meshRanges_[instance.gpuMeshIndex];
-        SDL_DrawGPUIndexedPrimitives(pass, range.indexCount, 1, range.firstIndex, 0, 0);
+        for (const MaterialDrawRange& materialRange : range.materialRanges) {
+            SDL_GPUTexture* selectedTexture = colorTexture_;
+            SDL_GPUSampler* selectedSampler = colorSampler_;
+            if (materialRange.textureIndex > 0U) {
+                const std::size_t resourceIndex =
+                    static_cast<std::size_t>(materialRange.textureIndex - 1U);
+                if (resourceIndex >= materialTextures_.size()) {
+                    lastError_ = "GPU material texture index is outside the uploaded resource table";
+                    SDL_EndGPURenderPass(pass);
+                    (void)SDL_SubmitGPUCommandBuffer(commandBuffer);
+                    return false;
+                }
+                selectedTexture = materialTextures_[resourceIndex].texture;
+                selectedSampler = materialTextures_[resourceIndex].sampler;
+            }
+            const SDL_GPUTextureSamplerBinding materialBinding{selectedTexture, selectedSampler};
+            SDL_BindGPUFragmentSamplers(pass, 0, &materialBinding, 1);
+            SDL_DrawGPUIndexedPrimitives(
+                pass, materialRange.indexCount, 1, materialRange.firstIndex, 0, 0);
+        }
     }
 
     SDL_EndGPURenderPass(pass);
@@ -2342,6 +2523,17 @@ void GpuRenderer::shutdown() noexcept {
             SDL_ReleaseGPUTexture(device_, colorTexture_);
             colorTexture_ = nullptr;
         }
+        for (MaterialTextureResource& resource : materialTextures_) {
+            if (resource.sampler != nullptr) {
+                SDL_ReleaseGPUSampler(device_, resource.sampler);
+                resource.sampler = nullptr;
+            }
+            if (resource.texture != nullptr) {
+                SDL_ReleaseGPUTexture(device_, resource.texture);
+                resource.texture = nullptr;
+            }
+        }
+        materialTextures_.clear();
         depthWidth_ = 0;
         depthHeight_ = 0;
         if (bloomPipeline_ != nullptr) {

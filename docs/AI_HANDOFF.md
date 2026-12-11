@@ -147,8 +147,8 @@ GitHubには少なくとも次のブランチが存在する。
 - SDL 3.2.10のshader resource binding規則に合わせ、fragment texture/sampler slot 0を使用する。
 
 ### 未実装・未確認
-- MTL基本メタデータ（`newmtl` / `Ka` / `Kd` / `Ks` / `Ns` / `d` / `Tr` / plain `map_Kd`）と三角形単位のmaterial割り当ては実装済み。`Kd` はCPU/GPU両描画に適用し、`Ka` / `Ks` / `Ns` もCPUのPhong近似とGPUのCook–Torrance経路に適用する。`Ns` からGGX roughnessへの変換は近似。透明度とmaterialごとのtexture選択・GPU texture resource管理は未実装。
-- PNG/JPEG/BMPのGPU texture loader（現GPU loaderはP3 PPMのみ）。
+- MTL基本メタデータ（`newmtl` / `Ka` / `Kd` / `Ks` / `Ns` / `d` / `Tr` / plain `map_Kd`）と三角形単位のmaterial割り当てを実装済み。`Kd` / `Ka` / `Ks` / `Ns` はCPU/GPU両描画に反映し、`map_Kd` は三角形単位で選択する。CPU/GPUともP3 PPMとBMPを読み込み、GPUはマテリアル別texture/samplerを保持して連続material rangeごとにbindする。`Ns` からGGX roughnessへの変換は近似。透明度の描画反映とPNG/JPEGデコードは未実装。
+- PNG/JPEGのGPU texture loader（現GPU loaderはP3 PPMとBMPに対応）。
 - mipmapは対応形式で生成し、非対応時は単一レベルへfallbackする。anisotropic filteringとnormal mapは未実装。
 - CPU/GPU共通Renderer API。GPU wireframeはSDL_GPUのline-fill pipelineで実装済み。
 - iPhone実機でのMetal shader compile、texture sampling、lightingの見た目、タッチ操作。
@@ -257,7 +257,7 @@ GitHubには少なくとも次のブランチが存在する。
 - GPU rendererはCPU rendererと同じ機能を持たない。
 - GPU mesh描画はOBJとプロシージャルメッシュを複数mesh rangeとして1組のvertex/index bufferへ格納し、SceneObjectごとにmesh rangeを選択して描画する。GPU wireframeは実装済み。GPU floor gridや全CPU描画機能の移植は未完了。
 - GPUの実行時mesh shaderはGpuRenderer.cpp内のMSL文字列。shaders/Metal内の別ファイルは実行時ロードしていない。
-- GPU texture samplingはP3 ASCII PPMに対応。現在はアップロード済みmeshで1つのP3テクスチャを共有する。三角形単位のMTL `Kd` / `Ka` / `Ks` / `Ns` はGPU描画に反映する。PNG/JPEG/BMPのGPU upload、MTL透明度の描画反映、materialごとの複数textureは未実装。
+- GPU texture samplingは共有P3 ASCII PPMに加え、MTL `map_Kd` のP3 PPM/BMPに対応する。三角形単位のMTL `Kd` / `Ka` / `Ks` / `Ns` と `map_Kd` をGPU描画に反映する。PNG/JPEGのGPU uploadとMTL透明度の描画反映は未実装。
 - mipmap生成は対応形式で実装済み。normal mapとanisotropic filteringは未実装。
 - iOSの物理端末GPU/Metal検証はCIだけではできない。
 - AABB以外の本格的な物理・衝突は未実装。
@@ -279,7 +279,7 @@ GitHubには少なくとも次のブランチが存在する。
 4. 非均一スケールとOBJ vnの有無で法線表示を確認。
 
 ### P2 — GPU materialと品質向上
-1. MTLのKd/Ka/Ks/NsはCPU/GPU描画に反映済み。次は透明度の描画仕様とmaterialごとのmap_Kd texture参照を追加。
+1. MTLのKd/Ka/Ks/NsとP3 PPM/BMPのmap_KdはCPU/GPU描画に反映済み。次は透明度の描画仕様とPNG/JPEG等の追加画像形式を検討。
 2. PNG/JPEG等の画像形式を追加（既存依存関係とiOS bundleを確認して選定）。
 3. mipmap生成とanisotropic filteringを追加。
 4. normal mapとanisotropic filteringを検討。
@@ -1066,3 +1066,12 @@ GPU shadow target format fallback — 2026-11-03
 - GPU geometry now carries the triangle's ambient color, specular color, shininess, and material-presence flag in dedicated vertex attributes. The MSL shader uses `Ks` as the specular F0 input and converts `Ns` to GGX perceptual roughness with `sqrt(2 / (Ns + 2))`, clamped to [0.045, 1]. This is an approximate mapping between Phong exponent and GGX roughness, not exact BRDF equivalence.
 - `obj_mesh_loader` regression tests cover parsed values, unassigned-material fallback, clamping, and the `Ns` conversion.
 - MTL opacity (`d` / `Tr`) and per-material `map_Kd` texture loading/binding remain metadata only. GPU still uses the shared P3 PPM texture. CI MSL compilation and IPA packaging must be checked against this commit; physical iPhone Metal rendering remains separate.
+
+
+## OBJ/MTL per-material diffuse textures — 2026-12-11
+
+- CPU triangle preparation selects the assigned material's `map_Kd` image when present; otherwise it retains the `SceneRenderItem` base texture. Decoded images use the existing CPU cache and support ASCII P3 PPM and BMP. A failed map load is logged and falls back to the instance texture.
+- GPU geometry keeps source triangle order and records contiguous index spans by material assignment. The depth prepass and shadow pass continue to draw the full mesh range; only the lit scene pass binds the material texture/sampler for each span.
+- GPU material textures support ASCII P3 PPM and BMP. BMP is converted with SDL3 surface conversion to tightly packed RGBA8. Identical normalized map paths share one GPU texture/sampler resource. The shared base P3 PPM texture is texture index 0; material maps use indices starting at 1.
+- GPU initialization reports a clear error if a referenced map image cannot be loaded or is outside the supported formats. PNG/JPEG decoding and MTL opacity rendering remain unsupported.
+- `diffuseTexturePathForTriangle` is shared by both renderers and covered by the OBJ loader regression test. CI must verify the implementation on its exact commit. Metal runtime pipeline creation, texture sampling appearance, and physical iPhone rendering still require device testing.

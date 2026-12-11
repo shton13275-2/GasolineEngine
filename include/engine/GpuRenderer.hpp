@@ -130,11 +130,22 @@ private:
     Uint32 depthWidth_{0};
     Uint32 depthHeight_{0};
     SDL_GPUSampleCount sampleCount_{SDL_GPU_SAMPLECOUNT_1};
+    struct MaterialDrawRange {
+        Uint32 firstIndex{0};
+        Uint32 indexCount{0};
+        Uint32 textureIndex{0}; // 0 = shared base texture, 1+ = map_Kd texture
+    };
     struct MeshRange {
         Uint32 firstIndex{0};
         Uint32 indexCount{0};
+        std::vector<MaterialDrawRange> materialRanges;
+    };
+    struct MaterialTextureResource {
+        SDL_GPUTexture* texture{nullptr};
+        SDL_GPUSampler* sampler{nullptr};
     };
     std::vector<MeshRange> meshRanges_;
+    std::vector<MaterialTextureResource> materialTextures_;
     std::string lastError_;
     std::string driverName_;
 };

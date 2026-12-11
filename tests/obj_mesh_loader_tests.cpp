@@ -161,6 +161,17 @@ int main() {
         std::cerr << "MTL color, shininess, transparency, or relative map_Kd path is incorrect.\n";
         return 1;
     }
+    const auto* mappedTexturePath = originalengine::diffuseTexturePathForTriangle(
+        materialMesh, materialMesh.triangles[0]);
+    const auto* unresolvedTexturePath = originalengine::diffuseTexturePathForTriangle(
+        materialMesh, materialMesh.triangles[1]);
+    const auto* unassignedTexturePath = originalengine::diffuseTexturePathForTriangle(
+        mesh, mesh.triangles[0]);
+    if (mappedTexturePath == nullptr || *mappedTexturePath != expectedTexturePath ||
+        unresolvedTexturePath != nullptr || unassignedTexturePath != nullptr) {
+        std::cerr << "Per-triangle map_Kd selection or fallback is incorrect.\n";
+        return 1;
+    }
 
     const auto parsedDiffuse = originalengine::diffuseColorForTriangle(
         materialMesh, materialMesh.triangles[0]);

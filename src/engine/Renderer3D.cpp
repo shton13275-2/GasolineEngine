@@ -682,28 +682,30 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
         }
         const Mesh& mesh = *instance.mesh;
         const Transform& meshTransform = instance.object->transform;
-        const TextureImage* meshTexture = nullptr;
-        if (!instance.texturePath.empty()) {
-            auto cached = textureCache_.find(instance.texturePath);
+        const auto textureForPath = [&](const std::string& texturePath) -> const TextureImage* {
+            if (texturePath.empty()) return nullptr;
+            auto cached = textureCache_.find(texturePath);
             if (cached == textureCache_.end()) {
                 TextureImage loaded;
-                if (loadTexture(instance.texturePath, loaded)) {
-                    cached = textureCache_.emplace(instance.texturePath, std::move(loaded)).first;
+                if (loadTexture(texturePath, loaded)) {
+                    cached = textureCache_.emplace(texturePath, std::move(loaded)).first;
                 } else {
                     SDL_Log("Could not load texture '%s' (working directory: '%s'); "
-                            "supported formats are P3 PPM and BMP. Rendering without texture.",
-                            instance.texturePath.c_str(), std::filesystem::current_path().string().c_str());
-                    cached = textureCache_.emplace(instance.texturePath, TextureImage{}).first;
+                            "supported formats are P3 PPM and BMP. Rendering without this texture.",
+                            texturePath.c_str(), std::filesystem::current_path().string().c_str());
+                    cached = textureCache_.emplace(texturePath, TextureImage{}).first;
                 }
             }
-            if (cached->second.width > 0) meshTexture = &cached->second;
-        }
+            return cached->second.width > 0 ? &cached->second : nullptr;
+        };
+        const TextureImage* meshTexture = textureForPath(instance.texturePath);
         struct TriangleToDraw {
             std::array<SDL_Vertex, 3> vertices;
             std::array<float, 3> depths;
             std::array<SDL_Color, 3> colors{};
             std::array<SDL_FPoint, 3> texCoords{};
             bool hasTexCoords{false};
+            const TextureImage* texture{nullptr};
         };
         std::vector<TriangleToDraw> triangles;
         triangles.reserve(mesh.triangles.size());
@@ -737,12 +739,19 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
             if (!valid) {
                 continue;
             }
+            const std::filesystem::path* materialTexturePath =
+                diffuseTexturePathForTriangle(mesh, triangle);
+            const TextureImage* triangleTexture = meshTexture;
+            if (materialTexturePath != nullptr) {
+                const TextureImage* mappedTexture = textureForPath(materialTexturePath->string());
+                if (mappedTexture != nullptr) triangleTexture = mappedTexture;
+            }
             const bool triangleFullyInFront = std::all_of(
                 sourcePolygon.begin(), sourcePolygon.end(),
                 [](const TexturedClipVertex& vertex) {
                     return vertex.position.z > nearPlane;
                 });
-            const bool triangleHasTexCoords = meshTexture != nullptr &&
+            const bool triangleHasTexCoords = triangleTexture != nullptr &&
                 sourceVertices[0]->hasTexCoord &&
                 sourceVertices[1]->hasTexCoord &&
                 sourceVertices[2]->hasTexCoord;
@@ -907,6 +916,7 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
                     sourceVertices[1] != nullptr && sourceVertices[1]->hasNormal &&
                     sourceVertices[2] != nullptr && sourceVertices[2]->hasNormal;
                 item.hasTexCoords = triangleHasTexCoords;
+                item.texture = triangleTexture;
                 for (std::size_t corner = 0; corner < 3; ++corner) {
                     SDL_Color vertexColor = flatColor;
                     if (hasVertexNormals) {
@@ -968,7 +978,7 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
                 rasterizeTriangle(width, height, projected, depths, triangle.colors,
                                   colorBuffer_, depthBuffer_,
                                   triangle.hasTexCoords ? &triangle.texCoords : nullptr,
-                                  triangle.hasTexCoords ? meshTexture : nullptr);
+                                  triangle.hasTexCoords ? triangle.texture : nullptr);
             }
         }
     }

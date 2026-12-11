@@ -73,6 +73,15 @@ struct Mesh {
     return {sanitize(diffuse[0]), sanitize(diffuse[1]), sanitize(diffuse[2])};
 }
 
+// Returns the diffuse texture assigned to a triangle, or nullptr when the
+// triangle has no valid material assignment or that material has no map_Kd.
+[[nodiscard]] inline const std::filesystem::path* diffuseTexturePathForTriangle(
+    const Mesh& mesh, const MeshTriangle& triangle) noexcept {
+    if (triangle.materialIndex >= mesh.materials.size()) return nullptr;
+    const auto& path = mesh.materials[triangle.materialIndex].diffuseTexturePath;
+    return path.empty() ? nullptr : &path;
+}
+
 struct MeshTriangleMaterialShading {
     bool hasMaterial{false};
     std::array<float, 3> ambient{0.0F, 0.0F, 0.0F};
