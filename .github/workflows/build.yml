@@ -171,6 +171,21 @@ jobs:
           mkdir -p ipa/Payload
           APP_PATH="$(find build-ios -type d -name originalengine_app.app -print -quit)"
           test -n "$APP_PATH"
+
+          # Verify that every source asset is bundled at the same relative path.
+          ASSET_ROOT="$(find "$APP_PATH" -type d -name assets -print -quit)"
+          if [ -z "$ASSET_ROOT" ]; then
+            echo "::error::The iOS app bundle does not contain its assets directory."
+            exit 1
+          fi
+          while IFS= read -r -d '' source_asset; do
+            relative_asset="${source_asset#assets/}"
+            if [ ! -f "$ASSET_ROOT/$relative_asset" ]; then
+              echo "::error::Missing bundled asset: $relative_asset"
+              exit 1
+            fi
+          done < <(find assets -type f -print0)
+
           cp -R "$APP_PATH" ipa/Payload/
           cd ipa
           /usr/bin/zip -qry GasolineEngine-iOS-unsigned.ipa Payload

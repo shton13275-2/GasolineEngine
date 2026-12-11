@@ -178,7 +178,7 @@ GitHubには少なくとも次のブランチが存在する。
 - Xcodeの`PRODUCT_BUNDLE_IDENTIFIER`も同じ値に設定し、CIでbuild settingとIPA内`Info.plist`の両方を検証する。
 - Bundle name: `Gasoline Engine`
 - `SDL_main.h` をmain.cppでincludeすること。過去にSDL_Initのmain entrypoint関連エラーが発生した。
-- iOS向けにOBJ/PPM資産とMetal shader sourceをResourcesに配置する設定がある。
+- iOS向けに `assets/` 以下の全ファイルを再帰的にResourcesへ配置し、相対ディレクトリ構造を保持する。OBJの `mtllib` とMTLの `map_Kd` が参照する追加ファイルも自動でbundle対象になる。Metal shader sourceはResources/shadersへ配置する。
 
 ### Workflow
 - `.github/workflows/build.yml`
@@ -1075,3 +1075,12 @@ GPU shadow target format fallback — 2026-11-03
 - GPU material textures support ASCII P3 PPM and BMP. BMP is converted with SDL3 surface conversion to tightly packed RGBA8. Identical normalized map paths share one GPU texture/sampler resource. The shared base P3 PPM texture is texture index 0; material maps use indices starting at 1.
 - GPU initialization reports a clear error if a referenced map image cannot be loaded or is outside the supported formats. PNG/JPEG decoding and MTL opacity rendering remain unsupported.
 - `diffuseTexturePathForTriangle` is shared by both renderers and covered by the OBJ loader regression test. CI must verify the implementation on its exact commit. Metal runtime pipeline creation, texture sampling appearance, and physical iPhone rendering still require device testing.
+
+
+## iOS asset bundle coverage — 2026-12-11
+
+- The iOS CMake target now recursively includes every regular file under `assets/` and assigns each file a bundle resource location that preserves its path relative to the repository root.
+- This covers OBJ `mtllib` libraries and MTL `map_Kd` images added beneath `assets/`, including nested directories, without maintaining a separate hard-coded asset list.
+- The iOS IPA packaging step checks that every source file under `assets/` exists in the generated app bundle at the same relative path before creating the IPA.
+- Windows packaging already copies the complete `assets/` directory after building.
+- This verifies resource packaging in CI. It does not prove that every MTL image decoder or GPU texture path works on a physical iPhone.

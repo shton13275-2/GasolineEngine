@@ -82,19 +82,28 @@ if(ORIGINALENGINE_BUILD_APP)
             XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "com.gasolineengine.demo"
             XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
         )
-        set_source_files_properties(
-            assets/demo.obj
-            assets/demo_texture.ppm
-            PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/assets"
+        # Bundle every asset recursively so OBJ mtllib and MTL map_Kd paths
+        # continue to resolve relative to their original directory structure.
+        file(GLOB_RECURSE ORIGINALENGINE_ASSET_FILES
+            CONFIGURE_DEPENDS
+            LIST_DIRECTORIES false
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/*"
         )
+        foreach(asset_file IN LISTS ORIGINALENGINE_ASSET_FILES)
+            file(RELATIVE_PATH asset_relative_path
+                "${CMAKE_CURRENT_SOURCE_DIR}" "${asset_file}")
+            get_filename_component(asset_relative_directory
+                "${asset_relative_path}" DIRECTORY)
+            set_source_files_properties("${asset_file}" PROPERTIES
+                MACOSX_PACKAGE_LOCATION "Resources/${asset_relative_directory}")
+        endforeach()
         set_source_files_properties(
             shaders/Metal/Basic3D.vert.metal
             shaders/Metal/Basic3D.frag.metal
             PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/shaders"
         )
         target_sources(originalengine_app PRIVATE
-            assets/demo.obj
-            assets/demo_texture.ppm
+            ${ORIGINALENGINE_ASSET_FILES}
             shaders/Metal/Basic3D.vert.metal
             shaders/Metal/Basic3D.frag.metal
         )

@@ -227,3 +227,11 @@ The user reported a slight visual improvement after a revised SSR attempt, but a
 - The shared base P3 PPM texture remains texture index 0. MTL textures use indices beginning at 1. A GPU initialization error identifies an image that cannot be loaded; a missing or unsupported material texture is not silently replaced with a different material.
 - Each material sampler and texture is released before destroying the SDL_GPU device. PNG/JPEG, MTL opacity, Metal runtime pipeline behavior, and physical iPhone appearance remain unverified or unsupported as appropriate.
 - The `obj_mesh_loader` CTest now also checks per-triangle texture-path selection and the no-map/unassigned fallback. It does not instantiate SDL_GPU or validate Metal sampling visually.
+
+
+## iOS asset packaging for OBJ/MTL references — 2026-12-11
+
+- The iOS app target recursively packages all regular files under `assets/`, retaining each file's relative directory path.
+- OBJ `mtllib` and MTL `map_Kd` references can therefore point to files within the packaged asset tree without adding each material file to a fixed CMake source list.
+- The IPA workflow verifies every source asset exists in the app bundle before archiving it.
+- This is a packaging check only; it does not execute the PPM/BMP decoders or validate Metal texture sampling on-device.

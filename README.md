@@ -82,7 +82,7 @@ cmake --build build-library --config Release
 
 ## iOS support (in progress)
 
-The current GitHub Actions workflow builds an arm64 iOS Device app bundle with the Xcode generator and packages it as an unsigned IPA. It includes the demo OBJ and P3 PPM assets in the app bundle. The deployment target is iOS 15.0. The workflow does not produce an iOS Simulator artifact.
+The current GitHub Actions workflow builds an arm64 iOS Device app bundle with the Xcode generator and packages it as an unsigned IPA. It recursively includes every file under `assets/`, preserving relative subdirectories so OBJ `mtllib` and MTL `map_Kd` references can resolve inside the app bundle. The deployment target is iOS 15.0. The workflow does not produce an iOS Simulator artifact.
 
 The app includes an initial virtual joystick on the left and a drag-to-look area on the right, with simultaneous movement and camera look. The IPA is unsigned and is not ready for ordinary device installation or App Store distribution. Physical-device startup, Metal rendering, touch behavior, and performance still require separate on-device verification.
 
@@ -198,6 +198,8 @@ Gasoline Engine は、C++20 を基盤として開発しているクロスプラ�
 ## OBJ メッシュローダー（試作）
 
 `ObjMeshLoader` は Wavefront OBJ の `v`（頂点）と `f`（面）レコードを読み込みます。多角形の面を三角形に分割し、正の頂点インデックスと負の頂点インデックスの両方に対応します。OBJ の UV 座標を使った透視補正付きのピクセル単位テクスチャ描画に対応しました。現時点では ASCII 形式の P3 PPM と BMP テクスチャを読み込み、CPU 側の Z バッファと既存の頂点ライティングを維持します。MTL の Kd（拡散反射色）に加え、Ka（環境色）・Ks（鏡面色）・Ns（光沢度）も三角形単位で CPU/GPU 描画に反映されます。GPUのNsはCook–Torrance方式に合わせた近似roughnessへ変換します。map_Kdは三角形単位で選択され、CPU/GPUともP3 PPMとBMPを読み込んで対応する面に適用します。未指定の面は既存の共通テクスチャを維持します。透明度の描画反映とPNG/JPEGのデコードは未実装です。面のインデックスを検証し、UVインデックスのない不正な末尾スラッシュ形式も拒否します。読み込みに失敗した場合は呼び出し元の既存メッシュを変更しません。
+
+`assets/` 以下のファイルはiOSアプリにも再帰的に同梱され、サブディレクトリ構造を維持します。OBJの `mtllib` とMTLの `map_Kd` が参照するファイルもこの仕組みでパッケージ対象になります。
 
 同梱の `assets/demo.obj` にあるピラミッドは一度読み込まれ、デモシーン内の 2 つのオブジェクトで共有されます。表示状態のオブジェクトは、それぞれの位置・回転・拡大縮小を反映して描画されます。非表示に設定されたオブジェクトは描画されません。OBJ の UV 座標を使った透視補正付きのピクセル単位テクスチャ描画に対応しました。CPU/GPU とも ASCII 形式の P3 PPM と BMP を読み込み、MTL の map_Kd を三角形単位で選択します。map_Kd がない面は既存の共通テクスチャを使用します。MTL の Kd（拡散反射色）に加え、Ka（環境色）・Ks（鏡面色）・Ns（光沢度）も三角形単位で CPU/GPU 描画に反映されます。GPU の Ns は Cook–Torrance 方式に合わせた近似 roughness へ変換します。透明度の描画反映と PNG/JPEG のデコードは未実装です。カメラの近接平面を横切る三角形は、投影の前にカメラ座標系でクリッピングされます。
 
