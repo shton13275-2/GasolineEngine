@@ -1,4 +1,5 @@
 #include "engine/Transparency.hpp"
+#include "engine/TextureImageLoader.hpp"
 #include "engine/Renderer3D.hpp"
 #include "engine/DemoCubeTransform.hpp"
 
@@ -28,129 +29,12 @@ struct Face {
     SDL_Color color;
 };
 
-bool readPpmToken(std::istream& input, std::string& token) {
-    token.clear();
-    char ch = 0;
-    while (input.get(ch)) {
-        if (ch == '#') {
-            input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
-            continue;
-        }
-        if (!std::isspace(static_cast<unsigned char>(ch))) {
-            token.push_back(ch);
-            break;
-        }
-    }
-    while (input.get(ch)) {
-        if (std::isspace(static_cast<unsigned char>(ch))) break;
-        token.push_back(ch);
-    }
-    return !token.empty();
-}
-
-bool loadPpmTexture(const std::string& path, TextureImage& texture) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) return false;
-    std::string token;
-    if (!readPpmToken(input, token) || token != "P3") return false;
-    auto readPositiveInt = [&](int& value) {
-        if (!readPpmToken(input, token)) return false;
-        try {
-            std::size_t consumed = 0;
-            const int parsed = std::stoi(token, &consumed);
-            if (consumed != token.size() || parsed <= 0) return false;
-            value = parsed;
-            return true;
-        } catch (...) { return false; }
-    };
-    int width = 0, height = 0, maxValue = 0;
-    if (!readPositiveInt(width) || !readPositiveInt(height) ||
-        !readPositiveInt(maxValue) || maxValue > 65535) return false;
-    const auto pixelCount = static_cast<std::size_t>(width) *
-                            static_cast<std::size_t>(height);
-    if (pixelCount > 16U * 1024U * 1024U) return false;
-    TextureImage loaded;
-    loaded.width = width;
-    loaded.height = height;
-    loaded.pixels.resize(pixelCount * 4U);
-    for (std::size_t i = 0; i < pixelCount; ++i) {
-        for (std::size_t channel = 0; channel < 3; ++channel) {
-            if (!readPpmToken(input, token)) return false;
-            int value = 0;
-            try {
-                std::size_t consumed = 0;
-                value = std::stoi(token, &consumed);
-                if (consumed != token.size() || value < 0 || value > maxValue) return false;
-            } catch (...) { return false; }
-            loaded.pixels[i * 4U + channel] = static_cast<Uint8>(
-                (static_cast<unsigned int>(value) * 255U) /
-                static_cast<unsigned int>(maxValue));
-        }
-        loaded.pixels[i * 4U + 3U] = 255;
-    }
-    texture = std::move(loaded);
+bool loadTexture(const std::string& path, TextureImage& texture, std::string& error) {
+    RgbaImage image;
+    if (!TextureImageLoader::loadFromFile(path, image, &error)) return false;
+    texture = {static_cast<int>(image.width), static_cast<int>(image.height),
+               std::move(image.pixels), image.hasTransparency};
     return true;
-}
-
-bool loadBmpTexture(const std::string& path, TextureImage& texture) {
-    SDL_Surface* loaded = SDL_LoadBMP(path.c_str());
-    if (loaded == nullptr) {
-        return false;
-    }
-
-    SDL_Surface* converted = SDL_ConvertSurface(loaded, SDL_PIXELFORMAT_RGBA32);
-    SDL_DestroySurface(loaded);
-    if (converted == nullptr) {
-        return false;
-    }
-
-    const auto destroyConverted = [&]() { SDL_DestroySurface(converted); };
-    if (converted->w <= 0 || converted->h <= 0 ||
-        converted->w > 16384 || converted->h > 16384) {
-        destroyConverted();
-        return false;
-    }
-
-    const auto pixelCount = static_cast<std::size_t>(converted->w) *
-                            static_cast<std::size_t>(converted->h);
-    if (pixelCount > 16U * 1024U * 1024U ||
-        converted->pitch < converted->w * 4) {
-        destroyConverted();
-        return false;
-    }
-
-    TextureImage loadedTexture;
-    loadedTexture.width = converted->w;
-    loadedTexture.height = converted->h;
-    loadedTexture.pixels.resize(pixelCount * 4U);
-    const auto* source = static_cast<const Uint8*>(converted->pixels);
-    for (int y = 0; y < converted->h; ++y) {
-        const auto* sourceRow = source + static_cast<std::size_t>(y) *
-                                         static_cast<std::size_t>(converted->pitch);
-        auto* destinationRow = loadedTexture.pixels.data() +
-                               static_cast<std::size_t>(y) *
-                               static_cast<std::size_t>(converted->w) * 4U;
-        std::copy_n(sourceRow, static_cast<std::size_t>(converted->w) * 4U,
-                    destinationRow);
-    }
-    destroyConverted();
-    texture = std::move(loadedTexture);
-    return true;
-}
-
-bool loadTexture(const std::string& path, TextureImage& texture) {
-    const std::filesystem::path filePath(path);
-    std::string extension = filePath.extension().string();
-    std::transform(extension.begin(), extension.end(), extension.begin(),
-                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-
-    if (extension == ".ppm" || extension == ".pnm") {
-        return loadPpmTexture(path, texture);
-    }
-    if (extension == ".bmp") {
-        return loadBmpTexture(path, texture);
-    }
-    return false;
 }
 
 SDL_Color sampleTexture(const TextureImage& texture, float u, float v) {
@@ -284,6 +168,8 @@ void rasterizeTriangle(
     const std::array<SDL_FPoint, 3>* texCoords = nullptr,
     const TextureImage* texture = nullptr, float opacity = 1.0F) {
     if (opacity <= 0.0F) return;
+    const bool blended = opacity < 1.0F ||
+        (texture && texCoords && texture->hasTransparency);
     const float area =
         (points[1].x - points[0].x) * (points[2].y - points[0].y) -
         (points[1].y - points[0].y) * (points[2].x - points[0].x);
@@ -340,13 +226,13 @@ void rasterizeTriangle(
         float w1 = rowW1;
         for (int x = left; x <= right; ++x) {
             const float w2 = 1.0F - w0 - w1;
-            if (opacity >= 1.0F && (w0 < -1.0e-5F || w1 < -1.0e-5F || w2 < -1.0e-5F)) {
+            if (!blended && (w0 < -1.0e-5F || w1 < -1.0e-5F || w2 < -1.0e-5F)) {
                 w0 += w0StepX;
                 w1 += w1StepX;
                 continue;
             }
 
-            if (opacity < 1.0F) {
+            if (blended) {
                 const float px = static_cast<float>(x) + 0.5F;
                 const float py = static_cast<float>(y) + 0.5F;
                 bool covered = true;
@@ -377,7 +263,7 @@ void rasterizeTriangle(
                 w1 += w1StepX;
                 continue;
             }
-            if (opacity >= 1.0F) depthBuffer[pixel] = depth;
+            if (!blended) depthBuffer[pixel] = depth;
             const std::size_t offset = pixel * 4U;
             const float colorWeight0 = w0 * invZ0 / reciprocalDepth;
             const float colorWeight1 = w1 * invZ1 / reciprocalDepth;
@@ -408,9 +294,7 @@ void rasterizeTriangle(
                 static_cast<unsigned int>(interpolateChannel(colors[0].b, colors[1].b, colors[2].b)) * texel.b / 255U);
             source[3] = static_cast<Uint8>(
                 static_cast<unsigned int>(interpolateChannel(colors[0].a, colors[1].a, colors[2].a)) * texel.a / 255U);
-            if (opacity < 1.0F) {
-                // MTL scalar opacity only; texture alpha maps are not supported.
-                source[3] = 255;
+            if (blended) {
                 transparency::sourceOver(colorBuffer.data() + offset, source, opacity);
             } else {
                 std::copy(source.begin(), source.end(), colorBuffer.data() + offset);
@@ -724,12 +608,13 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
             auto cached = textureCache_.find(texturePath);
             if (cached == textureCache_.end()) {
                 TextureImage loaded;
-                if (loadTexture(texturePath, loaded)) {
+                std::string error;
+                if (loadTexture(texturePath, loaded, error)) {
                     cached = textureCache_.emplace(texturePath, std::move(loaded)).first;
                 } else {
                     SDL_Log("Could not load texture '%s' (working directory: '%s'); "
-                            "supported formats are P3 PPM and BMP. Rendering without this texture.",
-                            texturePath.c_str(), std::filesystem::current_path().string().c_str());
+                            "%s. Rendering without this texture.",
+                            texturePath.c_str(), std::filesystem::current_path().string().c_str(), error.c_str());
                     cached = textureCache_.emplace(texturePath, TextureImage{}).first;
                 }
             }
@@ -786,6 +671,8 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
                 sourceVertices[0]->hasTexCoord &&
                 sourceVertices[1]->hasTexCoord &&
                 sourceVertices[2]->hasTexCoord;
+            const bool blended = opacity < 1.0F ||
+                (triangleHasTexCoords && triangleTexture->hasTransparency);
             const std::vector<TexturedClipVertex> polygon =
                 clipTexturedTriangleAgainstNearPlane(sourcePolygon, nearPlane);
             if (polygon.size() < 3) {
@@ -823,7 +710,7 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
 
                 // Back-face culling: the outward face normal must point toward
                 // the camera. Keep transparent faces and wireframe double-sided.
-                if (!wireframe && opacity >= 1.0F && normalLength > 1.0e-6F) {
+                if (!wireframe && !blended && normalLength > 1.0e-6F) {
                     const Vec3 toCamera{
                         -(points[0].x + points[1].x + points[2].x) / 3.0F,
                         -(points[0].y + points[1].y + points[2].y) / 3.0F,
@@ -987,7 +874,7 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
                         clippedVertices[corner].u, clippedVertices[corner].v
                     };
                 }
-                if (!wireframe && item.opacity < 1.0F) transparentTriangles.push_back(item);
+                if (!wireframe && blended) transparentTriangles.push_back(item);
                 else triangles.push_back(item);
                 ++renderedTriangles;
             }

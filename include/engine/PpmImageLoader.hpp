@@ -13,6 +13,7 @@ struct RgbaImage {
     std::uint32_t width{0};
     std::uint32_t height{0};
     std::vector<std::uint8_t> pixels;
+    bool hasTransparency{false}; // PNG alpha is below 255 in at least one texel
 
     [[nodiscard]] bool empty() const noexcept {
         return width == 0 || height == 0 || pixels.empty();

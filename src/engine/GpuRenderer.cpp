@@ -1,4 +1,6 @@
 #include "engine/Transparency.hpp"
+#include "engine/TextureImageLoader.hpp"
+#include "engine/TextureDecodeRules.hpp"
 #include "engine/GpuRenderer.hpp"
 #include "engine/GpuGeometryRules.hpp"
 #include "engine/TouchOverlay.hpp"
@@ -39,6 +41,7 @@ struct GeometryMaterialRange {
     Uint32 indexCount{0};
     std::size_t materialIndex{MeshTriangle::noMaterial};
     float opacity{1.0F};
+    bool textureAlpha{false};
     Vec3 centroid{};
 };
 
@@ -102,6 +105,7 @@ struct VertexOutput {
     float4 lightSpacePosition;
     float shadowDepthPacked;
     float materialOpacity [[flat]];
+    float textureAlpha [[flat]];
 };
 
 struct CameraConstants {
@@ -142,6 +146,7 @@ vertex VertexOutput main_vertex(
     output.lightSpacePosition = camera.shadowMvp * worldPosition;
     output.shadowDepthPacked = camera.depthFlags.x;
     output.materialOpacity = camera.depthFlags.y;
+    output.textureAlpha = camera.depthFlags.z;
     return output;
 }
 )metal";
@@ -171,6 +176,7 @@ struct VertexOutput {
     float4 lightSpacePosition;
     float shadowDepthPacked;
     float materialOpacity [[flat]];
+    float textureAlpha [[flat]];
 };
 
 struct CameraConstants {
@@ -190,9 +196,16 @@ fragment float4 main_fragment(
     texture2d<float> shadowMap [[texture(1)]],
     sampler shadowSampler [[sampler(1)]])
 {
-    const float3 sampledColor = input.hasTexCoord < 0.5
-        ? input.color
-        : baseColorTexture.sample(baseColorSampler, input.uv).rgb * input.color;
+    const float4 texel = input.hasTexCoord < 0.5 ? float4(1.0)
+        : baseColorTexture.sample(baseColorSampler, input.uv);
+    const bool texturedAlpha = input.textureAlpha > 0.5;
+    const float alpha = input.materialOpacity * (texturedAlpha ? texel.a : 1.0);
+    if (alpha <= 0.0) discard_fragment();
+    // Alpha-bearing textures are uploaded premultiplied so linear filtering
+    // and generated mipmaps cannot bleed RGB from fully transparent texels.
+    const float3 straightColor = texturedAlpha ? texel.rgb / max(texel.a, 0.000001)
+                                               : texel.rgb;
+    const float3 sampledColor = straightColor * input.color;
     const float3 normal = normalize(input.normal);
     const bool floorSurface = input.isFloor > 0.5;
     const float3 cyanTint = floorSurface
@@ -293,12 +306,12 @@ fragment float4 main_fragment(
     float3 color = ambient + directionalContribution + pointContribution + emission;
     // Transparent geometry is drawn after the opaque HDR composite. Map its
     // lighting using the same curve; do not feed its color to SSR or SSAO.
-    if (input.materialOpacity < 1.0) {
+    if (input.materialOpacity < 1.0 || texturedAlpha) {
         const float3 numerator = color * (2.51 * color + 0.03);
         const float3 denominator = color * (2.43 * color + 0.59) + 0.14;
         color = clamp(numerator / max(denominator, 0.0001), 0.0, 1.0);
     }
-    return float4(color, input.materialOpacity);
+    return float4(color, alpha);
 }
 )metal";
 
@@ -886,6 +899,8 @@ Matrix4 projectionMatrix(float aspectRatio) {
 bool buildGpuGeometry(const Mesh& mesh, std::vector<GpuVertex>& vertices,
                       std::vector<std::uint32_t>& indices,
                       std::vector<GeometryMaterialRange>& materialRanges,
+                      const std::unordered_map<std::string, Uint32>& textureIndices,
+                      const std::vector<RgbaImage>& images, bool baseAlpha,
                       std::string& error) {
     if (mesh.empty()) {
         error = "Cannot upload an empty mesh";
@@ -977,13 +992,25 @@ bool buildGpuGeometry(const Mesh& mesh, std::vector<GpuVertex>& vertices,
             triangle.materialIndex < mesh.materials.size()
                 ? triangle.materialIndex : MeshTriangle::noMaterial;
         const float opacity = opacityForTriangle(mesh, triangle);
-        if (opacity >= 1.0F && !materialRanges.empty() &&
+        bool textureAlpha = baseAlpha;
+        if (const auto* path = diffuseTexturePathForTriangle(mesh, triangle)) {
+            const auto found = textureIndices.find(path->lexically_normal().string());
+            if (found == textureIndices.end() || found->second == 0 ||
+                found->second > images.size()) {
+                error = "Unresolved map_Kd during GPU geometry preparation";
+                return false;
+            }
+            textureAlpha = images[found->second - 1U].hasTransparency;
+        }
+        textureAlpha = textureAlpha && triangleHasTexCoords;
+        if (opacity >= 1.0F && !textureAlpha && !materialRanges.empty() &&
+            !materialRanges.back().textureAlpha &&
             materialRanges.back().materialIndex == assignedMaterial &&
             materialRanges.back().firstIndex + materialRanges.back().indexCount ==
                 triangleFirstIndex) {
             materialRanges.back().indexCount += 3U;
         } else {
-            materialRanges.push_back({triangleFirstIndex, 3U, assignedMaterial, opacity,
+            materialRanges.push_back({triangleFirstIndex, 3U, assignedMaterial, opacity, textureAlpha,
                 {(a.x + b.x + c.x) / 3.0F, (a.y + b.y + c.y) / 3.0F,
                  (a.z + b.z + c.z) / 3.0F}});
         }
@@ -1052,71 +1079,6 @@ bool uploadBuffer(SDL_GPUDevice* device, SDL_GPUBuffer* destination,
     return true;
 }
 
-bool loadGpuTextureImage(
-    const std::filesystem::path& path, RgbaImage& output, std::string& error) {
-    std::string extension = path.extension().string();
-    std::transform(extension.begin(), extension.end(), extension.begin(),
-        [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-    if (extension == ".ppm" || extension == ".pnm") {
-        return PpmImageLoader::loadFromFile(path, output, &error);
-    }
-    if (extension != ".bmp") {
-        error = "Unsupported map_Kd image format (GPU supports P3 PPM and BMP): " +
-                path.string();
-        return false;
-    }
-
-    SDL_Surface* loaded = SDL_LoadBMP(path.string().c_str());
-    if (loaded == nullptr) {
-        error = "SDL_LoadBMP failed for " + path.string() + ": " + SDL_GetError();
-        return false;
-    }
-    SDL_Surface* converted = SDL_ConvertSurface(loaded, SDL_PIXELFORMAT_RGBA32);
-    SDL_DestroySurface(loaded);
-    if (converted == nullptr) {
-        error = "SDL_ConvertSurface failed for " + path.string() + ": " + SDL_GetError();
-        return false;
-    }
-    if (converted->w <= 0 || converted->h <= 0 ||
-        converted->w > 16384 || converted->h > 16384 ||
-        converted->pitch < converted->w * 4) {
-        SDL_DestroySurface(converted);
-        error = "BMP dimensions or row pitch are outside the supported range: " + path.string();
-        return false;
-    }
-    const std::uint64_t pixelCount =
-        static_cast<std::uint64_t>(converted->w) *
-        static_cast<std::uint64_t>(converted->h);
-    if (pixelCount > 16ULL * 1024ULL * 1024ULL ||
-        pixelCount > std::numeric_limits<std::uint32_t>::max() / 4U) {
-        SDL_DestroySurface(converted);
-        error = "BMP image is too large for a GPU texture upload: " + path.string();
-        return false;
-    }
-
-    RgbaImage decoded;
-    decoded.width = static_cast<Uint32>(converted->w);
-    decoded.height = static_cast<Uint32>(converted->h);
-    decoded.pixels.resize(static_cast<std::size_t>(pixelCount) * 4U);
-    const auto* source = static_cast<const Uint8*>(converted->pixels);
-    for (int y = 0; y < converted->h; ++y) {
-        const auto* sourceRow = source + static_cast<std::size_t>(y) *
-            static_cast<std::size_t>(converted->pitch);
-        auto* destinationRow = decoded.pixels.data() + static_cast<std::size_t>(y) *
-            static_cast<std::size_t>(converted->w) * 4U;
-        std::copy_n(sourceRow, static_cast<std::size_t>(converted->w) * 4U,
-                    destinationRow);
-    }
-    SDL_DestroySurface(converted);
-    if (!decoded.hasValidRgba8Data()) {
-        error = "Decoded BMP does not contain valid RGBA8 data: " + path.string();
-        return false;
-    }
-    output = std::move(decoded);
-    error.clear();
-    return true;
-}
-
 bool createGpuTextureResource(
     SDL_GPUDevice* device, const RgbaImage& image,
     SDL_GPUTexture*& outputTexture, SDL_GPUSampler*& outputSampler,
@@ -1171,6 +1133,12 @@ bool createGpuTextureResource(
         return false;
     }
     std::memcpy(mapped, image.pixels.data(), image.pixels.size());
+    if (image.hasTransparency) {
+        auto* rgba = static_cast<std::uint8_t*>(mapped);
+        for (std::size_t i = 0; i < image.pixels.size(); i += 4)
+            for (std::size_t c = 0; c < 3; ++c)
+                rgba[i+c] = texture_detail::premultiply(rgba[i+c], rgba[i+3]);
+    }
     SDL_UnmapGPUTransferBuffer(device, transfer);
 
     SDL_GPUCommandBuffer* commandBuffer = SDL_AcquireGPUCommandBuffer(device);
@@ -1278,7 +1246,7 @@ bool GpuRenderer::initialize(SDL_Window* window, const std::vector<const Mesh*>&
             }
             RgbaImage image;
             std::string imageError;
-            if (!loadGpuTextureImage(*texturePath, image, imageError)) {
+            if (!TextureImageLoader::loadFromFile(*texturePath, image, &imageError)) {
                 lastError_ = "Could not load MTL map_Kd texture '" + key + "': " + imageError;
                 return false;
             }
@@ -1295,7 +1263,9 @@ bool GpuRenderer::initialize(SDL_Window* window, const std::vector<const Mesh*>&
         std::vector<GpuVertex> meshVertices;
         std::vector<std::uint32_t> meshIndices;
         std::vector<GeometryMaterialRange> geometryRanges;
-        if (!buildGpuGeometry(*mesh, meshVertices, meshIndices, geometryRanges, lastError_)) {
+        if (!buildGpuGeometry(*mesh, meshVertices, meshIndices, geometryRanges,
+                              materialTextureIndices, materialTextureImages,
+                              texture.hasTransparency, lastError_)) {
             return false;
         }
         if (vertices.size() > std::numeric_limits<Uint32>::max() / sizeof(GpuVertex) -
@@ -1335,7 +1305,7 @@ bool GpuRenderer::initialize(SDL_Window* window, const std::vector<const Mesh*>&
             }
             meshRange.materialRanges.push_back({
                 firstIndex + sourceRange.firstIndex, sourceRange.indexCount, textureIndex,
-                sourceRange.opacity, sourceRange.centroid
+                sourceRange.opacity, sourceRange.textureAlpha, sourceRange.centroid
             });
         }
         meshRanges_.push_back(std::move(meshRange));
@@ -2069,7 +2039,7 @@ bool GpuRenderer::renderFrame(
             static_cast<Uint32>(sizeof(constants)));
         const MeshRange& range = meshRanges_[item.gpuMeshIndex];
         for (const auto& material : range.materialRanges) {
-            if (material.opacity >= 1.0F)
+            if (material.opacity >= 1.0F && !material.textureAlpha)
                 SDL_DrawGPUIndexedPrimitives(ssaoPass, material.indexCount, 1, material.firstIndex, 0, 0);
         }
     }
@@ -2112,7 +2082,7 @@ bool GpuRenderer::renderFrame(
                 static_cast<Uint32>(sizeof(constants)));
             const MeshRange& range = meshRanges_[item.gpuMeshIndex];
             for (const auto& material : range.materialRanges) {
-                if (material.opacity >= 1.0F)
+                if (material.opacity >= 1.0F && !material.textureAlpha)
                     SDL_DrawGPUIndexedPrimitives(shadowPass, material.indexCount, 1, material.firstIndex, 0, 0);
             }
         }
@@ -2217,10 +2187,11 @@ bool GpuRenderer::renderFrame(
         const Matrix4 modelView = multiply(view, model);
         for (const MaterialDrawRange& materialRange : range.materialRanges) {
             if (materialRange.opacity <= 0.0F) continue;
-            if (materialRange.opacity < 1.0F) {
+            if (materialRange.opacity < 1.0F || materialRange.textureAlpha) {
                 if (ssrDebugView == 0U) {
                     ObjectConstants transparentConstants = constants;
                     transparentConstants.depthFlags[1] = materialRange.opacity;
+                    transparentConstants.depthFlags[2] = materialRange.textureAlpha ? 1.0F : 0.0F;
                     const Vec3& c = materialRange.centroid;
                     const float depth = transparency::sortDepth(
                         modelView[2] * c.x + modelView[6] * c.y +

@@ -22,6 +22,7 @@ add_library(originalengine
     src/engine/Scene.cpp
     src/engine/ObjMeshLoader.cpp
     src/engine/PpmImageLoader.cpp
+    src/engine/TextureImageLoader.cpp
 )
 
 target_include_directories(originalengine
@@ -77,6 +78,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     target_link_libraries(originalengine PUBLIC SDL3::SDL3-static)
 else()
     target_link_libraries(originalengine PUBLIC SDL3::SDL3)
+endif()
+
+# PNG/JPEG use native codecs, with no new downloaded decoder or iOS dylib.
+if(WIN32)
+    target_link_libraries(originalengine PRIVATE windowscodecs ole32)
+elseif(APPLE)
+    find_library(ORIGINALENGINE_IMAGEIO ImageIO REQUIRED)
+    find_library(ORIGINALENGINE_COREGRAPHICS CoreGraphics REQUIRED)
+    find_library(ORIGINALENGINE_COREFOUNDATION CoreFoundation REQUIRED)
+    target_link_libraries(originalengine PRIVATE
+        ${ORIGINALENGINE_IMAGEIO} ${ORIGINALENGINE_COREGRAPHICS} ${ORIGINALENGINE_COREFOUNDATION})
 endif()
 
 if(ORIGINALENGINE_BUILD_APP)
@@ -162,6 +174,10 @@ if(BUILD_TESTING)
     add_executable(originalengine_ppm_image_tests tests/ppm_image_loader_tests.cpp)
     target_link_libraries(originalengine_ppm_image_tests PRIVATE originalengine)
     add_test(NAME ppm_image_loader COMMAND originalengine_ppm_image_tests)
+
+    add_executable(originalengine_texture_image_tests tests/texture_image_loader_tests.cpp)
+    target_link_libraries(originalengine_texture_image_tests PRIVATE originalengine)
+    add_test(NAME texture_image_loader COMMAND originalengine_texture_image_tests)
 
     add_executable(originalengine_renderer3d_tests tests/renderer3d_tests.cpp)
     target_link_libraries(originalengine_renderer3d_tests PRIVATE originalengine)

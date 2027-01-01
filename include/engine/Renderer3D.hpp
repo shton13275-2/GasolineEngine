@@ -18,6 +18,7 @@ struct TextureImage {
     int width{0};
     int height{0};
     std::vector<Uint8> pixels;
+    bool hasTransparency{false};
 };
 
 // A perspective-projected 3D renderer with a movable first-person camera.

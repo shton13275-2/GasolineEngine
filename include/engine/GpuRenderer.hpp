@@ -137,6 +137,7 @@ private:
         Uint32 indexCount{0};
         Uint32 textureIndex{0}; // 0 = shared base texture, 1+ = map_Kd texture
         float opacity{1.0F};
+        bool textureAlpha{false};
         Vec3 centroid{}; // local-space centroid for a single translucent triangle
     };
     struct MeshRange {

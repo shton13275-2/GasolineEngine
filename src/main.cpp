@@ -6,7 +6,7 @@
 #include "engine/BackendSwitchInput.hpp"
 #include "engine/GpuRenderer.hpp"
 #include "engine/ObjMeshLoader.hpp"
-#include "engine/PpmImageLoader.hpp"
+#include "engine/TextureImageLoader.hpp"
 #include "engine/PrimitiveMeshes.hpp"
 #include "engine/DemoCubeTransform.hpp"
 #include "engine/Scene.hpp"
@@ -278,7 +278,7 @@ int main(int argc, char* argv[]) {
         const std::filesystem::path texturePath = resolveAssetPath("assets/demo_texture.ppm");
         originalengine::RgbaImage demoTexture;
         std::string textureError;
-        if (!originalengine::PpmImageLoader::loadFromFile(texturePath, demoTexture, &textureError)) {
+        if (!originalengine::TextureImageLoader::loadFromFile(texturePath, demoTexture, &textureError)) {
             writeDiagnostic("Could not load GPU texture " + texturePath.string() + ": " + textureError);
         } else {
             writeDiagnostic("Loaded PPM texture: " + std::to_string(demoTexture.width) + "x" +

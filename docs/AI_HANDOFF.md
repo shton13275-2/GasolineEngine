@@ -1111,3 +1111,11 @@ Verified [Build #467](https://github.com/shton13275-2/GasolineEngine/actions/run
 - CPU/GPU now render scalar d/Tr opacity; see README and gpu-backend-integration.md for the exact pass order, limits, and regression coverage. Transparent geometry never enters SSR receiver/hit depth or scene color, and the opaque SSR DDA implementation is preserved.
 - CPU: global stable back-to-front sorting, depth test/no-write, straight-alpha RGBA composition including background; GPU: post-composite transparent pipeline using stored camera depth, same tone curve, and UI last. No transparent shadows/refraction/OIT or transparent SSR/SSAO/bloom; GPU transparency uses single-sample depth/color.
 - Local verification: OBJ/material numerical tests, SSR DDA reference, eight embedded MSL sources extracted. Windows/iOS CI must be checked against the new commit; Metal pipeline runtime and physical iPhone visual validation remain outstanding.
+
+
+## Shared PNG/JPEG texture decoding — 2027-01-01
+
+- Baseline `89d6d7e81a38a27134b09d64406d462f6a056d88` (Build #469 passed Windows/CTest 14/14 + iOS/Metal/IPA). User subsequently reported iPhone execution and moderately improved reflection; exact tested IPA commit and MTL alpha appearance were not recorded, so do not claim this new change has been device-tested.
+- `TextureImageLoader` uses checked OS WIC and ImageIO paths for PNG/JPEG; existing PPM/BMP remain portable. See README and GPU integration docs for bounded input/output, license/security choices, platform limits and PNG alpha behavior. No SDL3 dependency cache redesign.
+- CPU and GPU multiply MTL scalar alpha by PNG texel alpha. PNG alpha triangles stay in the transparent pass rather than corrupting SSR inputs. GPU texture filtering/mips use premultiplied RGB to reduce transparent edge bleed; shader restores straight RGB for lighting/blending.
+- Regression: new `texture_image_loader` CTest; software rasterizer test expanded. Local PPM and DDA numerical tests and MSL extraction ran; Windows/iOS CI must verify exact new SHA, and iPhone needs runtime PNG/JPEG/alpha/mipmap validation.

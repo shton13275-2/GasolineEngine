@@ -1,6 +1,7 @@
 #include "engine/Renderer3D.hpp"
 #include "engine/Camera.hpp"
 #include "engine/Transparency.hpp"
+#include "texture_fixtures.hpp"
 
 #include <memory>
 
@@ -102,6 +103,39 @@ int main() {
         std::cerr << "Transparent geometry behind opaque geometry must be occluded.\n";
         return 1;
     }
+
+#if defined(_WIN32) || defined(__APPLE__)
+    const auto directory = std::filesystem::temp_directory_path() / "GasolineEngineTextureRenderTests";
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (ec) return 1;
+    struct Cleanup { std::filesystem::path path; ~Cleanup() {
+        std::error_code ignored; std::filesystem::remove_all(path, ignored);
+    }} cleanup{directory};
+    if (!texture_fixtures::write(directory / "half.png", texture_fixtures::whiteHalfPng) ||
+        !texture_fixtures::write(directory / "clear.png", texture_fixtures::whiteClearPng) ||
+        !texture_fixtures::write(directory / "opaque.png", texture_fixtures::whiteOpaquePng)) return 1;
+    for (auto& vertex : nearMesh.vertices) {
+        vertex.hasTexCoord = true; vertex.u = 0.25F; vertex.v = 0.25F;
+    }
+    nearMesh.materials[0].opacity = 1.0F;
+    farMesh.materials[0].opacity = 1.0F;
+    nearMesh.materials[0].diffuseTexturePath = directory / "opaque.png";
+    if (!read({nearItem}, actual) || !close(actual, nearColor)) return 1;
+    nearMesh.materials[0].diffuseTexturePath = directory / "clear.png";
+    if (!read({nearItem, farItem}, actual) || !close(actual, farColor)) {
+        std::cerr << "Zero PNG alpha occluded opaque geometry.\n"; return 1;
+    }
+    nearMesh.materials[0].diffuseTexturePath = directory / "half.png";
+    for (const float opacity : {1.0F, 0.5F}) {
+        nearMesh.materials[0].opacity = opacity;
+        expected = farColor;
+        transparency::sourceOver(expected.data(), nearColor, opacity * 128.0F / 255.0F);
+        if (!read({nearItem, farItem}, actual) || !close(actual, expected)) {
+            std::cerr << "PNG alpha and MTL opacity failed to compose.\n"; return 1;
+        }
+    }
+#endif
 
     std::cout << "Renderer size tests passed.\n";
     return 0;

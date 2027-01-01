@@ -1,4 +1,5 @@
 #include "engine/PpmImageLoader.hpp"
+#include "engine/TextureDecodeRules.hpp"
 
 #include <charconv>
 #include <cctype>
@@ -34,6 +35,7 @@ bool nextToken(std::istream& input, std::string& token) {
             input.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
             break;
         }
+        if (token.size() >= 64) { input.setstate(std::ios::badbit); return false; }
         token.push_back(character);
     }
     return true;
@@ -49,11 +51,17 @@ bool parseUnsigned(const std::string& token, std::uint32_t& value) {
 
 bool PpmImageLoader::loadFromFile(
     const std::filesystem::path& path, RgbaImage& output, std::string* error) {
-    std::ifstream file(path);
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) {
         setError(error, "Could not open PPM file: " + path.string());
         return false;
     }
+    const auto length = file.tellg();
+    if (length <= 0 || length > static_cast<std::streamoff>(texture_detail::maxFileBytes)) {
+        setError(error, "PPM file is empty or exceeds the 64 MiB limit");
+        return false;
+    }
+    file.seekg(0);
     return loadFromStream(file, output, error);
 }
 
@@ -77,7 +85,7 @@ bool PpmImageLoader::loadFromStream(
 
     const std::uint64_t pixelCount =
         static_cast<std::uint64_t>(parsed.width) * static_cast<std::uint64_t>(parsed.height);
-    if (pixelCount > std::numeric_limits<std::uint32_t>::max() / 4U) {
+    if (!texture_detail::validDimensions(parsed.width, parsed.height)) {
         setError(error, "PPM image is too large for an SDL_GPU texture upload");
         return false;
     }
