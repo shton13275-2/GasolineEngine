@@ -1,3 +1,4 @@
+#include "engine/Transparency.hpp"
 #include "engine/Renderer3D.hpp"
 #include "engine/DemoCubeTransform.hpp"
 
@@ -281,7 +282,8 @@ void rasterizeTriangle(
     std::vector<Uint8>& colorBuffer,
     std::vector<float>& depthBuffer,
     const std::array<SDL_FPoint, 3>* texCoords = nullptr,
-    const TextureImage* texture = nullptr) {
+    const TextureImage* texture = nullptr, float opacity = 1.0F) {
+    if (opacity <= 0.0F) return;
     const float area =
         (points[1].x - points[0].x) * (points[2].y - points[0].y) -
         (points[1].y - points[0].y) * (points[2].x - points[0].x);
@@ -338,12 +340,28 @@ void rasterizeTriangle(
         float w1 = rowW1;
         for (int x = left; x <= right; ++x) {
             const float w2 = 1.0F - w0 - w1;
-            if (w0 < -1.0e-5F || w1 < -1.0e-5F || w2 < -1.0e-5F) {
+            if (opacity >= 1.0F && (w0 < -1.0e-5F || w1 < -1.0e-5F || w2 < -1.0e-5F)) {
                 w0 += w0StepX;
                 w1 += w1StepX;
                 continue;
             }
 
+            if (opacity < 1.0F) {
+                const float px = static_cast<float>(x) + 0.5F;
+                const float py = static_cast<float>(y) + 0.5F;
+                bool covered = true;
+                for (std::size_t i = 0; i < 3; ++i) {
+                    const auto& a = points[i];
+                    const auto& b = points[(i + 1U) % 3U];
+                    covered = covered && transparency::coversEdge(
+                        a.x, a.y, b.x, b.y, px, py, area);
+                }
+                if (!covered) {
+                    w0 += w0StepX;
+                    w1 += w1StepX;
+                    continue;
+                }
+            }
             const float reciprocalDepth = w0 * invZ0 + w1 * invZ1 + w2 * invZ2;
             if (reciprocalDepth <= 0.0F) {
                 w0 += w0StepX;
@@ -359,7 +377,7 @@ void rasterizeTriangle(
                 w1 += w1StepX;
                 continue;
             }
-            depthBuffer[pixel] = depth;
+            if (opacity >= 1.0F) depthBuffer[pixel] = depth;
             const std::size_t offset = pixel * 4U;
             const float colorWeight0 = w0 * invZ0 / reciprocalDepth;
             const float colorWeight1 = w1 * invZ1 / reciprocalDepth;
@@ -381,14 +399,22 @@ void rasterizeTriangle(
                                  (*texCoords)[2].y * w2 * invZ2) / reciprocalDepth;
                 texel = sampleTexture(*texture, u, v);
             }
-            colorBuffer[offset] = static_cast<Uint8>(
+            std::array<Uint8, 4> source{};
+            source[0] = static_cast<Uint8>(
                 static_cast<unsigned int>(interpolateChannel(colors[0].r, colors[1].r, colors[2].r)) * texel.r / 255U);
-            colorBuffer[offset + 1U] = static_cast<Uint8>(
+            source[1] = static_cast<Uint8>(
                 static_cast<unsigned int>(interpolateChannel(colors[0].g, colors[1].g, colors[2].g)) * texel.g / 255U);
-            colorBuffer[offset + 2U] = static_cast<Uint8>(
+            source[2] = static_cast<Uint8>(
                 static_cast<unsigned int>(interpolateChannel(colors[0].b, colors[1].b, colors[2].b)) * texel.b / 255U);
-            colorBuffer[offset + 3U] = static_cast<Uint8>(
+            source[3] = static_cast<Uint8>(
                 static_cast<unsigned int>(interpolateChannel(colors[0].a, colors[1].a, colors[2].a)) * texel.a / 255U);
+            if (opacity < 1.0F) {
+                // MTL scalar opacity only; texture alpha maps are not supported.
+                source[3] = 255;
+                transparency::sourceOver(colorBuffer.data() + offset, source, opacity);
+            } else {
+                std::copy(source.begin(), source.end(), colorBuffer.data() + offset);
+            }
             w0 += w0StepX;
             w1 += w1StepX;
         }
@@ -674,6 +700,17 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
         }
     }
 
+    struct TriangleToDraw {
+        std::array<SDL_Vertex, 3> vertices;
+        std::array<float, 3> depths;
+        std::array<SDL_Color, 3> colors{};
+        std::array<SDL_FPoint, 3> texCoords{};
+        bool hasTexCoords{false};
+        const TextureImage* texture{nullptr};
+        float opacity{1.0F};
+        float sortDepth{0.0F};
+    };
+    std::vector<TriangleToDraw> transparentTriangles;
     // Draw every visible scene object that has a valid mesh and transform.
     for (const SceneRenderItem& instance : renderItems) {
         if (!instance.renderOnCpu || instance.mesh == nullptr || instance.object == nullptr ||
@@ -699,18 +736,12 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
             return cached->second.width > 0 ? &cached->second : nullptr;
         };
         const TextureImage* meshTexture = textureForPath(instance.texturePath);
-        struct TriangleToDraw {
-            std::array<SDL_Vertex, 3> vertices;
-            std::array<float, 3> depths;
-            std::array<SDL_Color, 3> colors{};
-            std::array<SDL_FPoint, 3> texCoords{};
-            bool hasTexCoords{false};
-            const TextureImage* texture{nullptr};
-        };
         std::vector<TriangleToDraw> triangles;
         triangles.reserve(mesh.triangles.size());
 
         for (const MeshTriangle& triangle : mesh.triangles) {
+            const float opacity = opacityForTriangle(mesh, triangle);
+            if (opacity <= 0.0F) continue;
             std::array<TexturedClipVertex, 3> sourcePolygon{};
             bool valid = true;
             std::array<const MeshVertex*, 3> sourceVertices{};
@@ -791,8 +822,8 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
                     normal.x * normal.x + normal.y * normal.y + normal.z * normal.z);
 
                 // Back-face culling: the outward face normal must point toward
-                // the camera. Keep wireframe double-sided for debugging.
-                if (!wireframe && normalLength > 1.0e-6F) {
+                // the camera. Keep transparent faces and wireframe double-sided.
+                if (!wireframe && opacity >= 1.0F && normalLength > 1.0e-6F) {
                     const Vec3 toCamera{
                         -(points[0].x + points[1].x + points[2].x) / 3.0F,
                         -(points[0].y + points[1].y + points[2].y) / 3.0F,
@@ -816,6 +847,10 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
                 constexpr Vec3 lightDirection{0.35F, 0.75F, -0.55F};
                 constexpr float lightLength = 0.99624294F;
                 TriangleToDraw item{};
+                item.opacity = opacity;
+                item.sortDepth = transparency::sortDepth(
+                    (sourcePolygon[0].position.z + sourcePolygon[1].position.z +
+                     sourcePolygon[2].position.z) / 3.0F);
                 const SDL_Color unmodifiedBaseColor = instance.texturePath.empty()
                     ? SDL_Color{18, 72, 112, 255}
                     : SDL_Color{72, 190, 238, 255};
@@ -952,7 +987,8 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
                         clippedVertices[corner].u, clippedVertices[corner].v
                     };
                 }
-                triangles.push_back(item);
+                if (!wireframe && item.opacity < 1.0F) transparentTriangles.push_back(item);
+                else triangles.push_back(item);
                 ++renderedTriangles;
             }
         }
@@ -989,6 +1025,19 @@ bool Renderer3D::render(int width, int height, double elapsedSeconds,
             rasterizeDepthLine(width, height, line.a, line.depthA,
                                line.b, line.depthB, gridColor,
                                colorBuffer_, depthBuffer_);
+        }
+        std::stable_sort(transparentTriangles.begin(), transparentTriangles.end(),
+            [](const TriangleToDraw& a, const TriangleToDraw& b) {
+                return a.sortDepth > b.sortDepth;
+            });
+        for (const TriangleToDraw& triangle : transparentTriangles) {
+            const std::array<SDL_FPoint, 3> projected{
+                triangle.vertices[0].position, triangle.vertices[1].position,
+                triangle.vertices[2].position};
+            rasterizeTriangle(width, height, projected, triangle.depths, triangle.colors,
+                colorBuffer_, depthBuffer_,
+                triangle.hasTexCoords ? &triangle.texCoords : nullptr,
+                triangle.hasTexCoords ? triangle.texture : nullptr, triangle.opacity);
         }
         if (!SDL_UpdateTexture(depthTexture_, nullptr, colorBuffer_.data(), width * 4)) {
             SDL_Log("SDL_UpdateTexture for depth buffer failed: %s", SDL_GetError());

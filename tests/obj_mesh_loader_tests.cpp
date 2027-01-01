@@ -1,4 +1,6 @@
 #include "engine/ObjMeshLoader.hpp"
+#include "engine/Transparency.hpp"
+#include <limits>
 
 #include <array>
 #include <filesystem>
@@ -197,6 +199,43 @@ int main() {
         clampedMaterialMesh, clampedTriangle);
     if (clampedDiffuse != std::array<float, 3>{0.0F, 0.35F, 1.0F}) {
         std::cerr << "MTL Kd values were not clamped to the renderer's supported range.\n";
+        return 1;
+    }
+
+    if (std::abs(originalengine::opacityForTriangle(materialMesh, materialMesh.triangles[0]) -
+                0.75F) > 1.0e-6F ||
+        originalengine::opacityForTriangle(materialMesh, materialMesh.triangles[1]) != 1.0F ||
+        originalengine::opacityForTriangle(mesh, mesh.triangles[0]) != 1.0F) {
+        std::cerr << "Parsed Tr or opaque material fallback was incorrect.\n";
+        return 1;
+    }
+    for (const auto& [input, expected] : std::array<std::array<float, 2>, 5>{{
+        {{-1.0F, 0.0F}}, {{0.0F, 0.0F}}, {{0.5F, 0.5F}}, {{2.0F, 1.0F}},
+        {{std::numeric_limits<float>::quiet_NaN(), 1.0F}}
+    }}) {
+        clampedMaterialMesh.materials[0].opacity = input;
+        if (originalengine::opacityForTriangle(clampedMaterialMesh, clampedTriangle) != expected) {
+            std::cerr << "Material opacity was not safely bounded.\n";
+            return 1;
+        }
+    }
+    using originalengine::transparency::sourceOver;
+    std::array<std::uint8_t, 4> pixel{0, 0, 255, 255};
+    sourceOver(pixel.data(), {255, 0, 0, 255}, 0.5F);
+    if (pixel != std::array<std::uint8_t, 4>{128, 0, 128, 255}) return 1;
+    sourceOver(pixel.data(), {0, 255, 0, 255}, 0.0F);
+    if (pixel != std::array<std::uint8_t, 4>{128, 0, 128, 255}) return 1;
+    std::array<std::uint8_t, 4> clear{};
+    sourceOver(clear.data(), {255, 0, 0, 255}, 0.5F);
+    if (clear != std::array<std::uint8_t, 4>{255, 0, 0, 128}) return 1;
+    sourceOver(clear.data(), {0, 0, 255, 255}, 0.5F);
+    if (clear[0] < 84 || clear[0] > 86 || clear[2] < 169 || clear[2] > 171 ||
+        clear[3] != 192) return 1;
+    using originalengine::transparency::coversEdge;
+    if (coversEdge(0, 0, 2, 2, 1, 1, 1) ==
+        coversEdge(2, 2, 0, 0, 1, 1, 1) ||
+        coversEdge(0, 0, 2, 2, 1, 1, 1) != coversEdge(2, 2, 0, 0, 1, 1, -1)) {
+        std::cerr << "Shared transparent edges must be owned by one triangle.\n";
         return 1;
     }
 

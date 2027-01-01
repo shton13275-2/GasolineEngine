@@ -1103,3 +1103,11 @@ CI caches the installed package (archive, headers and CMake exports), not the ap
 Baseline before this change: [run #465](https://github.com/shton13275-2/GasolineEngine/actions/runs/53076475912), iOS CMake configure 391.9 s, generate 0.1 s, 276 log lines containing “Looking for” (including results); source cache missed. See [iOS build performance](ios-build-performance.md) for the measurement procedure and verified results.
 
 Verified [Build #467](https://github.com/shton13275-2/GasolineEngine/actions/runs/53078059868) at commit `65c7f76084ef1c98ed61128b39f5bf1259566990`: iOS job elapsed time fell from 452 s (old #465) to 97 s (cold) and 59 s (warm, exact cache hit with SDL3 build skipped). App configure was 14.5 s cold and 14.8 s warm. Both iOS jobs passed Metal compilation and IPA validation; Windows Smoke Test and 14/14 CTest tests passed. Physical-device testing remains outstanding. See the performance document for detailed timing and the initial lipo verification fix.
+
+
+## MTL scalar transparency — 2027-01-01
+
+- Baseline: `2995cb0b2fa83ec2f56f2278ecf5b9cf63b2a172`; target only `ios/initial-support`.
+- CPU/GPU now render scalar d/Tr opacity; see README and gpu-backend-integration.md for the exact pass order, limits, and regression coverage. Transparent geometry never enters SSR receiver/hit depth or scene color, and the opaque SSR DDA implementation is preserved.
+- CPU: global stable back-to-front sorting, depth test/no-write, straight-alpha RGBA composition including background; GPU: post-composite transparent pipeline using stored camera depth, same tone curve, and UI last. No transparent shadows/refraction/OIT or transparent SSR/SSAO/bloom; GPU transparency uses single-sample depth/color.
+- Local verification: OBJ/material numerical tests, SSR DDA reference, eight embedded MSL sources extracted. Windows/iOS CI must be checked against the new commit; Metal pipeline runtime and physical iPhone visual validation remain outstanding.

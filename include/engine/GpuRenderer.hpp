@@ -97,6 +97,8 @@ private:
     SDL_GPUDevice* device_{nullptr};
     SDL_GPUGraphicsPipeline* pipeline_{nullptr};
     SDL_GPUGraphicsPipeline* wireframePipeline_{nullptr};
+    SDL_GPUGraphicsPipeline* transparentPipeline_{nullptr};
+    SDL_GPUGraphicsPipeline* transparentWireframePipeline_{nullptr};
     SDL_GPUGraphicsPipeline* overlayPipeline_{nullptr};
     SDL_GPUGraphicsPipeline* bloomPipeline_{nullptr};
     SDL_GPUGraphicsPipeline* shadowPipeline_{nullptr};
@@ -134,6 +136,8 @@ private:
         Uint32 firstIndex{0};
         Uint32 indexCount{0};
         Uint32 textureIndex{0}; // 0 = shared base texture, 1+ = map_Kd texture
+        float opacity{1.0F};
+        Vec3 centroid{}; // local-space centroid for a single translucent triangle
     };
     struct MeshRange {
         Uint32 firstIndex{0};

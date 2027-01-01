@@ -1,3 +1,4 @@
+#include "engine/Transparency.hpp"
 #include "engine/GpuRenderer.hpp"
 #include "engine/GpuGeometryRules.hpp"
 #include "engine/TouchOverlay.hpp"
@@ -37,6 +38,8 @@ struct GeometryMaterialRange {
     Uint32 firstIndex{0};
     Uint32 indexCount{0};
     std::size_t materialIndex{MeshTriangle::noMaterial};
+    float opacity{1.0F};
+    Vec3 centroid{};
 };
 
 using Matrix4 = std::array<float, 16>;
@@ -98,6 +101,7 @@ struct VertexOutput {
     float materialRoughness;
     float4 lightSpacePosition;
     float shadowDepthPacked;
+    float materialOpacity [[flat]];
 };
 
 struct CameraConstants {
@@ -137,6 +141,7 @@ vertex VertexOutput main_vertex(
     output.materialRoughness = camera.materialFlags.w;
     output.lightSpacePosition = camera.shadowMvp * worldPosition;
     output.shadowDepthPacked = camera.depthFlags.x;
+    output.materialOpacity = camera.depthFlags.y;
     return output;
 }
 )metal";
@@ -165,6 +170,7 @@ struct VertexOutput {
     float materialRoughness;
     float4 lightSpacePosition;
     float shadowDepthPacked;
+    float materialOpacity [[flat]];
 };
 
 struct CameraConstants {
@@ -284,7 +290,15 @@ fragment float4 main_fragment(
         ? clamp(input.materialAmbient, float3(0.0), float3(1.0)) * ambientStrength
         : albedo * ambientStrength * (1.0 - metallic);
 
-    return float4(ambient + directionalContribution + pointContribution + emission, 1.0);
+    float3 color = ambient + directionalContribution + pointContribution + emission;
+    // Transparent geometry is drawn after the opaque HDR composite. Map its
+    // lighting using the same curve; do not feed its color to SSR or SSAO.
+    if (input.materialOpacity < 1.0) {
+        const float3 numerator = color * (2.51 * color + 0.03);
+        const float3 denominator = color * (2.43 * color + 0.59) + 0.14;
+        color = clamp(numerator / max(denominator, 0.0001), 0.0, 1.0);
+    }
+    return float4(color, input.materialOpacity);
 }
 )metal";
 
@@ -962,13 +976,16 @@ bool buildGpuGeometry(const Mesh& mesh, std::vector<GpuVertex>& vertices,
         const std::size_t assignedMaterial =
             triangle.materialIndex < mesh.materials.size()
                 ? triangle.materialIndex : MeshTriangle::noMaterial;
-        if (!materialRanges.empty() &&
+        const float opacity = opacityForTriangle(mesh, triangle);
+        if (opacity >= 1.0F && !materialRanges.empty() &&
             materialRanges.back().materialIndex == assignedMaterial &&
             materialRanges.back().firstIndex + materialRanges.back().indexCount ==
                 triangleFirstIndex) {
             materialRanges.back().indexCount += 3U;
         } else {
-            materialRanges.push_back({triangleFirstIndex, 3U, assignedMaterial});
+            materialRanges.push_back({triangleFirstIndex, 3U, assignedMaterial, opacity,
+                {(a.x + b.x + c.x) / 3.0F, (a.y + b.y + c.y) / 3.0F,
+                 (a.z + b.z + c.z) / 3.0F}});
         }
     }
 
@@ -1317,7 +1334,8 @@ bool GpuRenderer::initialize(SDL_Window* window, const std::vector<const Mesh*>&
                 }
             }
             meshRange.materialRanges.push_back({
-                firstIndex + sourceRange.firstIndex, sourceRange.indexCount, textureIndex
+                firstIndex + sourceRange.firstIndex, sourceRange.indexCount, textureIndex,
+                sourceRange.opacity, sourceRange.centroid
             });
         }
         meshRanges_.push_back(std::move(meshRange));
@@ -1493,9 +1511,32 @@ bool GpuRenderer::initialize(SDL_Window* window, const std::vector<const Mesh*>&
         pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_LINE;
         wireframePipeline_ = SDL_CreateGPUGraphicsPipeline(device_, &pipelineInfo);
     }
+    if (pipeline_ != nullptr && wireframePipeline_ != nullptr) {
+        SDL_GPUColorTargetDescription transparentTarget{};
+        transparentTarget.format = swapchainFormat;
+        auto& blend = transparentTarget.blend_state;
+        blend.enable_blend = true;
+        blend.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        blend.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        blend.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        blend.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+        blend.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        blend.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        pipelineInfo.target_info.color_target_descriptions = &transparentTarget;
+        pipelineInfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        pipelineInfo.depth_stencil_state.enable_depth_write = false;
+        pipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS;
+        pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+        transparentPipeline_ = SDL_CreateGPUGraphicsPipeline(device_, &pipelineInfo);
+        if (transparentPipeline_ != nullptr) {
+            pipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_LINE;
+            transparentWireframePipeline_ = SDL_CreateGPUGraphicsPipeline(device_, &pipelineInfo);
+        }
+    }
     SDL_ReleaseGPUShader(device_, fragmentShader);
     SDL_ReleaseGPUShader(device_, vertexShader);
-    if (pipeline_ == nullptr || wireframePipeline_ == nullptr) {
+    if (pipeline_ == nullptr || wireframePipeline_ == nullptr ||
+        transparentPipeline_ == nullptr || transparentWireframePipeline_ == nullptr) {
         setError("SDL_CreateGPUGraphicsPipeline");
         shutdown();
         return false;
@@ -1949,7 +1990,8 @@ bool GpuRenderer::renderFrame(
     float framesPerSecond, bool wireframe, bool ssrEnabled, Uint32 ssrDebugView) {
     processSsrDiagnosticsReadback();
     if (device_ == nullptr || window_ == nullptr || pipeline_ == nullptr ||
-        wireframePipeline_ == nullptr || bloomPipeline_ == nullptr ||
+        wireframePipeline_ == nullptr || transparentPipeline_ == nullptr ||
+        transparentWireframePipeline_ == nullptr || bloomPipeline_ == nullptr ||
         bloomSampler_ == nullptr ||
         vertexBuffer_ == nullptr || indexBuffer_ == nullptr || meshRanges_.empty()) {
         lastError_ = "GPU renderer is not initialized";
@@ -2000,7 +2042,7 @@ bool GpuRenderer::renderFrame(
     ssaoDepthTarget.texture = ssaoDepthAttachmentTexture_;
     ssaoDepthTarget.clear_depth = 1.0F;
     ssaoDepthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
-    ssaoDepthTarget.store_op = SDL_GPU_STOREOP_DONT_CARE;
+    ssaoDepthTarget.store_op = SDL_GPU_STOREOP_STORE;
     ssaoDepthTarget.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
     ssaoDepthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
     SDL_GPURenderPass* ssaoPass = SDL_BeginGPURenderPass(
@@ -2026,7 +2068,10 @@ bool GpuRenderer::renderFrame(
         SDL_PushGPUVertexUniformData(commandBuffer, 0, &constants,
             static_cast<Uint32>(sizeof(constants)));
         const MeshRange& range = meshRanges_[item.gpuMeshIndex];
-        SDL_DrawGPUIndexedPrimitives(ssaoPass, range.indexCount, 1, range.firstIndex, 0, 0);
+        for (const auto& material : range.materialRanges) {
+            if (material.opacity >= 1.0F)
+                SDL_DrawGPUIndexedPrimitives(ssaoPass, material.indexCount, 1, material.firstIndex, 0, 0);
+        }
     }
     SDL_EndGPURenderPass(ssaoPass);
 
@@ -2066,7 +2111,10 @@ bool GpuRenderer::renderFrame(
             SDL_PushGPUVertexUniformData(commandBuffer, 0, &constants,
                 static_cast<Uint32>(sizeof(constants)));
             const MeshRange& range = meshRanges_[item.gpuMeshIndex];
-            SDL_DrawGPUIndexedPrimitives(shadowPass, range.indexCount, 1, range.firstIndex, 0, 0);
+            for (const auto& material : range.materialRanges) {
+                if (material.opacity >= 1.0F)
+                    SDL_DrawGPUIndexedPrimitives(shadowPass, material.indexCount, 1, material.firstIndex, 0, 0);
+            }
         }
         SDL_EndGPURenderPass(shadowPass);
     }
@@ -2109,6 +2157,30 @@ bool GpuRenderer::renderFrame(
         }
     }
 
+    struct TransparentDraw {
+        const MaterialDrawRange* material;
+        ObjectConstants constants;
+        float depth;
+    };
+    std::vector<TransparentDraw> transparentDraws;
+    const auto drawMaterial = [&](SDL_GPURenderPass* target,
+                                  const MaterialDrawRange& material) {
+        SDL_GPUTexture* selectedTexture = colorTexture_;
+        SDL_GPUSampler* selectedSampler = colorSampler_;
+        if (material.textureIndex > 0U) {
+            const std::size_t resourceIndex = static_cast<std::size_t>(material.textureIndex - 1U);
+            if (resourceIndex >= materialTextures_.size()) {
+                lastError_ = "GPU material texture index is outside the uploaded resource table";
+                return false;
+            }
+            selectedTexture = materialTextures_[resourceIndex].texture;
+            selectedSampler = materialTextures_[resourceIndex].sampler;
+        }
+        const SDL_GPUTextureSamplerBinding binding{selectedTexture, selectedSampler};
+        SDL_BindGPUFragmentSamplers(target, 0, &binding, 1);
+        SDL_DrawGPUIndexedPrimitives(target, material.indexCount, 1, material.firstIndex, 0, 0);
+        return true;
+    };
     SDL_BindGPUGraphicsPipeline(pass, wireframe ? wireframePipeline_ : pipeline_);
     for (const SceneRenderItem& instance : renderItems) {
         const SceneObject* object = instance.object;
@@ -2138,28 +2210,30 @@ bool GpuRenderer::renderFrame(
         constants.pointLightColorIntensity[3] = 3.2F;
         constants.shadowMvp = multiply(lightVP, model);
         constants.depthFlags[0] = shadowDepthPacked_ ? 1.0F : 0.0F;
+        constants.depthFlags[1] = 1.0F;
         SDL_PushGPUVertexUniformData(commandBuffer, 0, &constants,
                                      static_cast<Uint32>(sizeof(constants)));
         const MeshRange& range = meshRanges_[instance.gpuMeshIndex];
+        const Matrix4 modelView = multiply(view, model);
         for (const MaterialDrawRange& materialRange : range.materialRanges) {
-            SDL_GPUTexture* selectedTexture = colorTexture_;
-            SDL_GPUSampler* selectedSampler = colorSampler_;
-            if (materialRange.textureIndex > 0U) {
-                const std::size_t resourceIndex =
-                    static_cast<std::size_t>(materialRange.textureIndex - 1U);
-                if (resourceIndex >= materialTextures_.size()) {
-                    lastError_ = "GPU material texture index is outside the uploaded resource table";
-                    SDL_EndGPURenderPass(pass);
-                    (void)SDL_SubmitGPUCommandBuffer(commandBuffer);
-                    return false;
+            if (materialRange.opacity <= 0.0F) continue;
+            if (materialRange.opacity < 1.0F) {
+                if (ssrDebugView == 0U) {
+                    ObjectConstants transparentConstants = constants;
+                    transparentConstants.depthFlags[1] = materialRange.opacity;
+                    const Vec3& c = materialRange.centroid;
+                    const float depth = transparency::sortDepth(
+                        modelView[2] * c.x + modelView[6] * c.y +
+                        modelView[10] * c.z + modelView[14]);
+                    transparentDraws.push_back({&materialRange, transparentConstants, depth});
                 }
-                selectedTexture = materialTextures_[resourceIndex].texture;
-                selectedSampler = materialTextures_[resourceIndex].sampler;
+                continue;
             }
-            const SDL_GPUTextureSamplerBinding materialBinding{selectedTexture, selectedSampler};
-            SDL_BindGPUFragmentSamplers(pass, 0, &materialBinding, 1);
-            SDL_DrawGPUIndexedPrimitives(
-                pass, materialRange.indexCount, 1, materialRange.firstIndex, 0, 0);
+            if (!drawMaterial(pass, materialRange)) {
+                SDL_EndGPURenderPass(pass);
+                (void)SDL_SubmitGPUCommandBuffer(commandBuffer);
+                return false;
+            }
         }
     }
 
@@ -2211,11 +2285,66 @@ bool GpuRenderer::renderFrame(
     SDL_PushGPUFragmentUniformData(commandBuffer, 0, &compositeConstants,
         static_cast<Uint32>(sizeof(compositeConstants)));
     SDL_DrawGPUPrimitives(compositePass, 3, 1, 0, 0);
-    if (showTouchControls && overlayPipeline_ != nullptr) {
+    if (transparentDraws.empty() && showTouchControls && overlayPipeline_ != nullptr) {
         drawOverlay(commandBuffer, compositePass, width, height, movementActive, movementX, movementY,
                     framesPerSecond, ssrEnabled, ssrDebugView);
     }
     SDL_EndGPURenderPass(compositePass);
+
+    if (!transparentDraws.empty()) {
+        std::stable_sort(transparentDraws.begin(), transparentDraws.end(),
+            [](const TransparentDraw& a, const TransparentDraw& b) { return a.depth > b.depth; });
+        SDL_GPUColorTargetInfo transparentColor{};
+        transparentColor.texture = swapchainTexture;
+        transparentColor.load_op = SDL_GPU_LOADOP_LOAD;
+        transparentColor.store_op = SDL_GPU_STOREOP_STORE;
+        SDL_GPUDepthStencilTargetInfo transparentDepth{};
+        transparentDepth.texture = ssaoDepthAttachmentTexture_;
+        transparentDepth.load_op = SDL_GPU_LOADOP_LOAD;
+        transparentDepth.store_op = SDL_GPU_STOREOP_DONT_CARE;
+        transparentDepth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+        transparentDepth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+        SDL_GPURenderPass* transparentPass = SDL_BeginGPURenderPass(
+            commandBuffer, &transparentColor, 1, &transparentDepth);
+        if (transparentPass == nullptr) {
+            setError("SDL_BeginGPURenderPass(transparent)");
+            (void)SDL_SubmitGPUCommandBuffer(commandBuffer);
+            return false;
+        }
+        SDL_BindGPUGraphicsPipeline(transparentPass,
+            wireframe ? transparentWireframePipeline_ : transparentPipeline_);
+        SDL_BindGPUVertexBuffers(transparentPass, 0, &vertexBinding, 1);
+        SDL_BindGPUIndexBuffer(transparentPass, &indexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        if (shadowMappingEnabled_) {
+            const SDL_GPUTextureSamplerBinding shadowBinding{shadowColorTexture_, shadowSampler_};
+            SDL_BindGPUFragmentSamplers(transparentPass, 1, &shadowBinding, 1);
+        }
+        for (const TransparentDraw& draw : transparentDraws) {
+            SDL_PushGPUVertexUniformData(commandBuffer, 0, &draw.constants,
+                                         static_cast<Uint32>(sizeof(draw.constants)));
+            if (!drawMaterial(transparentPass, *draw.material)) {
+                SDL_EndGPURenderPass(transparentPass);
+                (void)SDL_SubmitGPUCommandBuffer(commandBuffer);
+                return false;
+            }
+        }
+        SDL_EndGPURenderPass(transparentPass);
+
+        if (showTouchControls && overlayPipeline_ != nullptr) {
+            compositeTargets[0].load_op = SDL_GPU_LOADOP_LOAD;
+            compositeTargets[1].load_op = SDL_GPU_LOADOP_LOAD;
+            SDL_GPURenderPass* overlayPass = SDL_BeginGPURenderPass(
+                commandBuffer, compositeTargets, 2, nullptr);
+            if (overlayPass == nullptr) {
+                setError("SDL_BeginGPURenderPass(overlay after transparency)");
+                (void)SDL_SubmitGPUCommandBuffer(commandBuffer);
+                return false;
+            }
+            drawOverlay(commandBuffer, overlayPass, width, height, movementActive,
+                        movementX, movementY, framesPerSecond, ssrEnabled, ssrDebugView);
+            SDL_EndGPURenderPass(overlayPass);
+        }
+    }
 
     const Uint64 diagnosticTicks = SDL_GetTicks();
     const bool requestDiagnostics =
@@ -2469,6 +2598,14 @@ void GpuRenderer::shutdown() noexcept {
         if (overlayPipeline_ != nullptr) {
             SDL_ReleaseGPUGraphicsPipeline(device_, overlayPipeline_);
             overlayPipeline_ = nullptr;
+        }
+        if (transparentWireframePipeline_ != nullptr) {
+            SDL_ReleaseGPUGraphicsPipeline(device_, transparentWireframePipeline_);
+            transparentWireframePipeline_ = nullptr;
+        }
+        if (transparentPipeline_ != nullptr) {
+            SDL_ReleaseGPUGraphicsPipeline(device_, transparentPipeline_);
+            transparentPipeline_ = nullptr;
         }
         if (wireframePipeline_ != nullptr) {            SDL_ReleaseGPUGraphicsPipeline(device_, wireframePipeline_);
             wireframePipeline_ = nullptr;

@@ -73,6 +73,15 @@ struct Mesh {
     return {sanitize(diffuse[0]), sanitize(diffuse[1]), sanitize(diffuse[2])};
 }
 
+// MTL d is opacity (Tr is converted by the loader). Missing or invalid
+// material assignments retain the existing opaque rendering behavior.
+[[nodiscard]] inline float opacityForTriangle(
+    const Mesh& mesh, const MeshTriangle& triangle) noexcept {
+    if (triangle.materialIndex >= mesh.materials.size()) return 1.0F;
+    const float opacity = mesh.materials[triangle.materialIndex].opacity;
+    return std::isfinite(opacity) ? std::clamp(opacity, 0.0F, 1.0F) : 1.0F;
+}
+
 // Returns the diffuse texture assigned to a triangle, or nullptr when the
 // triangle has no valid material assignment or that material has no map_Kd.
 [[nodiscard]] inline const std::filesystem::path* diffuseTexturePathForTriangle(
