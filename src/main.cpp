@@ -380,7 +380,7 @@ int main(int argc, char* argv[]) {
                                 event.tfinger.x, event.tfinger.y,
                                 static_cast<float>(touchWidth),
                                 static_cast<float>(touchHeight))) {
-                            ssrDebugView = (ssrDebugView + 1U) % 5U;
+                            ssrDebugView = (ssrDebugView + 1U) % 7U;
                             writeSsrDiagnostic("debug_view=" + std::to_string(ssrDebugView));
                         } else if (gpuMode && originalengine::touch_overlay::containsSsrButton(
                                 event.tfinger.x, event.tfinger.y,
@@ -437,7 +437,7 @@ int main(int argc, char* argv[]) {
                     camera.adjustMouseSensitivity(0.0005F);
                 } else if (!smokeTest && event.type == SDL_EVENT_KEY_DOWN &&
                            !event.key.repeat && event.key.key == SDLK_V) {
-                    ssrDebugView = (ssrDebugView + 1U) % 5U;
+                    ssrDebugView = (ssrDebugView + 1U) % 7U;
                     writeSsrDiagnostic("debug_view=" + std::to_string(ssrDebugView));
                 } else if (!smokeTest && event.type == SDL_EVENT_KEY_DOWN &&
                            !event.key.repeat && event.key.key == SDLK_T) {
@@ -611,7 +611,7 @@ int main(int argc, char* argv[]) {
                             if (gpuStats.sampleSerial != lastSsrGpuDiagnosticsSerial) {
                                 lastSsrGpuDiagnosticsSerial = gpuStats.sampleSerial;
                                 writeSsrDiagnostic(
-                                    "gpu sample=" + std::to_string(gpuStats.sampleSerial) +
+                                    "gpu trace=dda255 sample=" + std::to_string(gpuStats.sampleSerial) +
                                     " pixels=" + std::to_string(gpuStats.totalPixels) +
                                     " depth_valid_pixels=" + std::to_string(gpuStats.depthValidPixels) +
                                     " reflective_pixels=" + std::to_string(gpuStats.reflectivePixels) +

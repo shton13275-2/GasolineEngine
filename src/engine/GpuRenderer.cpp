@@ -58,6 +58,8 @@ struct CompositeConstants {
     Matrix4 viewProjection{};
     float cameraPosition[4]{};
     float depthFlags[4]{};
+    float projectionDepth[4]{};
+    float floorNormal[4]{};
 };
 
 constexpr char vertexSource[] = R"metal(
@@ -301,19 +303,20 @@ constexpr char shadowVertexSource[] = R"metal(
 #include <metal_stdlib>
 using namespace metal;
 struct ShadowInput { float3 position [[attribute(0)]]; };
-struct ShadowOutput { float4 position [[position]]; float depthPacked; };
+struct ShadowOutput { float4 position [[position]]; float depthPacked; float receiver; };
 struct ShadowConstants { float4x4 mvp; float4x4 model; float4 depthFlags; };
 vertex ShadowOutput shadow_vertex(ShadowInput in [[stage_in]], constant ShadowConstants& c [[buffer(0)]]) {
     ShadowOutput output;
     output.position = c.mvp * float4(in.position, 1.0);
     output.depthPacked = c.depthFlags.x;
+    output.receiver = c.depthFlags.y;
     return output;
 }
 )metal";
 constexpr char shadowFragmentSource[] = R"metal(
 #include <metal_stdlib>
 using namespace metal;
-struct ShadowOutput { float4 position [[position]]; float depthPacked; };
+struct ShadowOutput { float4 position [[position]]; float depthPacked; float receiver; };
 float4 packDepth24(float depth) {
     const float safeDepth = clamp(depth, 0.0, 1.0 - 1.0 / 16581375.0);
     float3 encoded = fract(safeDepth * float3(1.0, 255.0, 65025.0));
@@ -321,9 +324,14 @@ float4 packDepth24(float depth) {
     return float4(encoded, 1.0);
 }
 fragment float4 shadow_fragment(ShadowOutput input [[stage_in]]) {
-    return input.depthPacked > 0.5
-        ? packDepth24(input.position.z)
-        : float4(input.position.z, 0.0, 0.0, 1.0);
+    // Only the camera pass sets receiver. Shadow-map depth stays unsigned.
+    if (input.depthPacked > 0.5) {
+        float4 packed = packDepth24(input.position.z);
+        packed.a = input.receiver > 0.5 ? 0.0 : 1.0;
+        return packed;
+    }
+    return float4(input.receiver > 0.5 ? -input.position.z : input.position.z,
+                  0.0, 0.0, 1.0);
 }
 )metal";
 
@@ -359,6 +367,8 @@ struct CompositeConstants {
     float4x4 viewProjection;
     float4 cameraPosition;
     float4 depthFlags;
+    float4 projectionDepth;
+    float4 floorNormal;
 };
 
 float3 reconstructWorldPosition(float2 uv, float depth, constant CompositeConstants& c)
@@ -366,6 +376,17 @@ float3 reconstructWorldPosition(float2 uv, float depth, constant CompositeConsta
     const float2 ndcXY = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     float4 world = c.inverseViewProjection * float4(ndcXY, depth, 1.0);
     return world.xyz / max(abs(world.w), 0.00001) * (world.w < 0.0 ? -1.0 : 1.0);
+}
+
+// R32 stores receiver identity in the sign; packed depth uses the alpha
+// channel. The shadow pass never sets that identity. Nearest sampling keeps
+// both the depth and the receiver bit from the same texel.
+float cameraDepth(float4 sample, bool packed) {
+    return packed ? dot(sample.rgb, float3(1.0, 1.0 / 255.0, 1.0 / 65025.0))
+                  : abs(sample.r);
+}
+bool cameraReceiver(float4 sample, bool packed) {
+    return packed ? sample.a < 0.5 : sample.r < 0.0;
 }
 
 struct BloomFragmentOutput {
@@ -384,9 +405,8 @@ fragment BloomFragmentOutput bloom_fragment(
     const float2 texel = 1.0 / float2(sceneTexture.get_width(), sceneTexture.get_height());
     const float2 uv = input.uv;
     const float4 centerDepthSample = depthTexture.sample(depthSampler, uv);
-    const float centerDepth = constants.depthFlags.x > 0.5
-        ? dot(centerDepthSample, float4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 0.0))
-        : centerDepthSample.r;
+    const bool packed = constants.depthFlags.x > 0.5;
+    const float centerDepth = cameraDepth(centerDepthSample, packed);
     float3 base = sceneTexture.sample(sceneSampler, uv).rgb;
     float3 reflectionColor = float3(0.0);
     float reflectionWeight = 0.0;
@@ -395,222 +415,114 @@ fragment BloomFragmentOutput bloom_fragment(
     float diagnosticRayHit = 0.0;
     float2 diagnosticHitUV = float2(0.0);
 
-    // Reconstruct a world-space position from the camera depth prepass.
-    // Neighbor positions provide a screen-space normal estimate without
-    // requiring a second normal-buffer render target.
-    if (constants.depthFlags.y > 0.5 && centerDepth < 0.999) {
+    // The prepass marks the actual visible floor geometry, not a world-Y band.
+    // Trace on the original reflection line; skip only a short distance and
+    // the source texel, without translating the line along the normal.
+    if (constants.depthFlags.y > 0.5 && centerDepth < 1.0 &&
+        cameraReceiver(centerDepthSample, packed)) {
+        diagnosticReceiverMask = 1.0;
         const float3 worldPosition = reconstructWorldPosition(uv, centerDepth, constants);
+        const float3 normal = normalize(constants.floorNormal.xyz);
+        const float3 incident = normalize(worldPosition - constants.cameraPosition.xyz);
+        const float3 direction = reflect(incident, normal);
+        const float startDistance = 0.02;
+        const float maxDistance = 12.0;
+        const float4 startClip = constants.viewProjection *
+            float4(worldPosition + direction * startDistance, 1.0);
+        const float4 fullEndClip = constants.viewProjection *
+            float4(worldPosition + direction * maxDistance, 1.0);
 
-        // The current demo has one known reflective surface: the horizontal
-        // floor plane at world Y = -1.5. Do not infer reflective materials
-        // from screen-space depth normals: that incorrectly marks the cube's
-        // top/bottom faces and pyramid facets as reflective too.
-        const float floorDistance = abs(worldPosition.y + 1.5);
-        const float surfaceMask = 1.0 - smoothstep(0.025, 0.09, floorDistance);
-        diagnosticReceiverMask = surfaceMask;
-        // Only reflective floor pixels need an SSR trace. The previous code
-        // marched every visible depth pixel, including cube/pyramid surfaces,
-        // even though their final reflection weight was zero.
-        if (surfaceMask > 0.001) {
-        const float3 normal = float3(0.0, 1.0, 0.0);
-        const float3 viewDirection = normalize(constants.cameraPosition.xyz - worldPosition);
-        const float3 incident = -viewDirection;
-        const float3 reflectedDirection = normalize(reflect(incident, normal));
-        // Offset away from the source surface and skip the near-field region
-        // where adjacent depth discontinuities otherwise create false hits.
-        const float3 rayOrigin = worldPosition + normal * 0.075;
-        const float edgeFade = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-        const float screenFade = smoothstep(0.025, 0.14, edgeFade);
-        float previousRayDistance = 0.0;
-        float previousDepthDelta = -1.0;
-        float hitDistance = 0.0;
-        bool hasPreviousSample = false;
-        float2 hitUV = float2(0.0);
-        bool hitFound = false;
-        // Thickness is measured in world units, not nonlinear projected-depth units.
-        // The lower bound rejects precision noise; the upper bound rejects hits
-        // that are too far behind the visible surface.
-        const float minHitThickness = 0.002;
-        const float maxHitThickness = 0.08;
-        // The march step grows geometrically (0.035 * 1.03^n) so 96 steps cover
-        // about 19 world units instead of 2.3. The accepted hit thickness grows
-        // with the local step so far hits are not rejected as too thick.
-        const float stepGrowth = 1.03;
-
-        // March in world space, then compare the ray point with the scene point
-        // reconstructed from the depth sample at the projected screen position.
-        for (uint step = 1; step <= 96; ++step) {
-            diagnosticRayMarchSteps = float(step);
-            const float growthPower = pow(stepGrowth, float(step - 1));
-            const float distanceAlongRay =
-                0.12 + 0.035 * (growthPower - 1.0) / (stepGrowth - 1.0);
-            const float hitThickness = max(maxHitThickness, 0.25 * 0.035 * growthPower);
-            const float3 samplePosition = rayOrigin + reflectedDirection * distanceAlongRay;
-            const float4 clip = constants.viewProjection * float4(samplePosition, 1.0);
-            if (clip.w <= 0.001) break;
-            const float3 projected = clip.xyz / clip.w;
-            const float2 sampleUV = float2(projected.x * 0.5 + 0.5, 0.5 - projected.y * 0.5);
-            if (any(sampleUV <= float2(0.003)) || any(sampleUV >= float2(0.997)) ||
-                projected.z <= 0.0 || projected.z >= 1.0) break;
-
-            const float4 sceneDepthSample = depthTexture.sample(depthSampler, sampleUV);
-            const float sceneDepth = constants.depthFlags.x > 0.5
-                ? dot(sceneDepthSample, float4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 0.0))
-                : sceneDepthSample.r;
-            if (sceneDepth < 0.999) {
-                const float3 sceneWorldPosition =
-                    reconstructWorldPosition(sampleUV, sceneDepth, constants);
-                const float rayCameraDistance =
-                    length(samplePosition - constants.cameraPosition.xyz);
-                const float sceneCameraDistance =
-                    length(sceneWorldPosition - constants.cameraPosition.xyz);
-                const float depthDelta = rayCameraDistance - sceneCameraDistance;
-
-                // A hit must cross from in-front to behind the visible depth.
-                // Do not apply the maximum thickness until after refinement:
-                // a coarse step can land farther behind than the accepted band.
-                if (hasPreviousSample && depthDelta > minHitThickness &&
-                    previousDepthDelta <= minHitThickness) {
-                    float lowDistance = previousRayDistance;
-                    float highDistance = distanceAlongRay;
-
-                    // Six binary steps reduce the local march interval (0.035 up to
-                    // about 0.6 world units at the far end) by a factor of 64.
-                    for (uint refine = 0; refine < 6; ++refine) {
-                        const float middleDistance = (lowDistance + highDistance) * 0.5;
-                        const float3 middlePosition =
-                            rayOrigin + reflectedDirection * middleDistance;
-                        const float4 middleClip =
-                            constants.viewProjection * float4(middlePosition, 1.0);
-                        if (middleClip.w <= 0.001) break;
-                        const float3 middleProjected = middleClip.xyz / middleClip.w;
-                        const float2 middleUV = float2(
-                            middleProjected.x * 0.5 + 0.5,
-                            0.5 - middleProjected.y * 0.5);
-                        if (any(middleUV <= float2(0.003)) ||
-                            any(middleUV >= float2(0.997))) break;
-
-                        const float4 middleDepthSample =
-                            depthTexture.sample(depthSampler, middleUV);
-                        const float middleSceneDepth = constants.depthFlags.x > 0.5
-                            ? dot(middleDepthSample,
-                                float4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 0.0))
-                            : middleDepthSample.r;
-                        if (middleSceneDepth < 0.999) {
-                            const float3 middleSceneWorldPosition =
-                                reconstructWorldPosition(
-                                    middleUV, middleSceneDepth, constants);
-                            const float middleDelta =
-                                length(middlePosition - constants.cameraPosition.xyz) -
-                                length(middleSceneWorldPosition - constants.cameraPosition.xyz);
-                            if (middleDelta > minHitThickness) {
-                                highDistance = middleDistance;
-                            } else {
-                                lowDistance = middleDistance;
-                            }
-                        } else {
-                            // Background is in front of any geometry at this UV.
-                            lowDistance = middleDistance;
-                        }
-                    }
-
-                    // Re-evaluate the refined high endpoint and apply the
-                    // world-space thickness interval to the final candidate.
-                    const float3 refinedPosition =
-                        rayOrigin + reflectedDirection * highDistance;
-                    const float4 refinedClip =
-                        constants.viewProjection * float4(refinedPosition, 1.0);
-                    if (refinedClip.w > 0.001) {
-                        const float3 refinedProjected = refinedClip.xyz / refinedClip.w;
-                        const float2 candidateUV = float2(
-                            refinedProjected.x * 0.5 + 0.5,
-                            0.5 - refinedProjected.y * 0.5);
-                        if (all(candidateUV > float2(0.003)) &&
-                            all(candidateUV < float2(0.997))) {
-                            const float4 candidateDepthSample =
-                                depthTexture.sample(depthSampler, candidateUV);
-                            const float candidateDepth = constants.depthFlags.x > 0.5
-                                ? dot(candidateDepthSample,
-                                    float4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 0.0))
-                                : candidateDepthSample.r;
-                            if (candidateDepth < 0.999) {
-                                const float3 candidateWorldPosition =
-                                    reconstructWorldPosition(
-                                        candidateUV, candidateDepth, constants);
-                                const float candidateDelta =
-                                    length(refinedPosition - constants.cameraPosition.xyz) -
-                                    length(candidateWorldPosition - constants.cameraPosition.xyz);
-                                if (candidateDelta > minHitThickness &&
-                                    candidateDelta <= hitThickness) {
-                                    // Reject hits on silhouette edges. A ray that passes
-                                    // under an object (for example below a floating cube)
-                                    // converges on the object's edge pixel, where the depth
-                                    // buffer jumps to the surface behind it. A real surface
-                                    // hit has continuous depth in the four neighboring texels.
-                                    const float2 depthTexel = 1.0 / float2(
-                                        depthTexture.get_width(), depthTexture.get_height());
-                                    const float candidateDistance =
-                                        length(candidateWorldPosition - constants.cameraPosition.xyz);
-                                    const float edgeTolerance = 0.1 + 0.03 * candidateDistance;
-                                    const float2 neighborOffsets[4] = {
-                                        float2(1.0, 0.0), float2(-1.0, 0.0),
-                                        float2(0.0, 1.0), float2(0.0, -1.0)
-                                    };
-                                    bool continuousSurface = true;
-                                    for (uint neighbor = 0; neighbor < 4; ++neighbor) {
-                                        const float2 neighborUV =
-                                            candidateUV + neighborOffsets[neighbor] * depthTexel;
-                                        const float4 neighborSample =
-                                            depthTexture.sample(depthSampler, neighborUV);
-                                        const float neighborDepth = constants.depthFlags.x > 0.5
-                                            ? dot(neighborSample,
-                                                float4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 0.0))
-                                            : neighborSample.r;
-                                        if (neighborDepth >= 0.999) {
-                                            continuousSurface = false;
-                                            break;
-                                        }
-                                        const float3 neighborWorldPosition =
-                                            reconstructWorldPosition(neighborUV, neighborDepth, constants);
-                                        const float neighborDistance =
-                                            length(neighborWorldPosition - constants.cameraPosition.xyz);
-                                        if (abs(neighborDistance - candidateDistance) > edgeTolerance) {
-                                            continuousSurface = false;
-                                            break;
-                                        }
-                                    }
-                                    if (continuousSurface) {
-                                        hitUV = candidateUV;
-                                        hitDistance = highDistance;
-                                        hitFound = true;
-                                    }
+        // Clip the endpoint against the camera's homogeneous near/far planes
+        // before dividing by w. The start is already inside the depth range.
+        if (startClip.w > 0.00001 && startClip.z >= 0.0 &&
+            startClip.z <= startClip.w && dot(incident, normal) < 0.0) {
+            float endFraction = 1.0;
+            if (fullEndClip.z < 0.0)
+                endFraction = min(endFraction, startClip.z /
+                    (startClip.z - fullEndClip.z));
+            const float startFar = startClip.w - startClip.z;
+            const float endFar = fullEndClip.w - fullEndClip.z;
+            if (endFar < 0.0)
+                endFraction = min(endFraction, startFar / (startFar - endFar));
+            const float4 endClip = mix(startClip, fullEndClip, endFraction);
+            if (endClip.w > 0.00001 && endFraction > 0.0) {
+                const float endDistance = mix(startDistance, maxDistance, endFraction);
+                const float2 dimensions = float2(depthTexture.get_width(), depthTexture.get_height());
+                const float2 startPixel = float2(startClip.x / startClip.w * 0.5 + 0.5,
+                    0.5 - startClip.y / startClip.w * 0.5) * dimensions;
+                const float2 endPixel = float2(endClip.x / endClip.w * 0.5 + 0.5,
+                    0.5 - endClip.y / endClip.w * 0.5) * dimensions;
+                const float2 delta = endPixel - startPixel;
+                const float2 invW = 1.0 / float2(startClip.w, endClip.w);
+                const float2 ndcDepth = float2(startClip.z, endClip.z) * invW;
+                const float2 distanceOverW = float2(startDistance, endDistance) * invW;
+                int2 cell = int2(floor(startPixel));
+                const int2 sourceCell = int2(floor(uv * dimensions));
+                const int2 cellStep = int2(delta.x > 0.0 ? 1 : -1,
+                                           delta.y > 0.0 ? 1 : -1);
+                const float2 boundary = float2(cell) +
+                    float2(delta.x > 0.0 ? 1.0 : 0.0, delta.y > 0.0 ? 1.0 : 0.0);
+                const float2 stride = float2(abs(delta.x) > 0.000001 ? 1.0 / abs(delta.x) : 1e20,
+                                             abs(delta.y) > 0.000001 ? 1.0 / abs(delta.y) : 1e20);
+                float2 next = float2(abs(delta.x) > 0.000001 ? (boundary.x - startPixel.x) / delta.x : 1e20,
+                                     abs(delta.y) > 0.000001 ? (boundary.y - startPixel.y) / delta.y : 1e20);
+                float entry = 0.0;
+                // Exact grid traversal, one depth lookup per nonempty cell.
+                // 255 bounds mobile work and fits the diagnostic byte exactly.
+                for (uint step = 0; step < 255; ++step) {
+                    if (any(cell < int2(0)) || any(cell >= int2(dimensions))) break;
+                    const float exit = min(1.0, min(next.x, next.y));
+                    if (exit > entry && any(cell != sourceCell)) {
+                        diagnosticRayMarchSteps += 1.0;
+                        const float2 cellUV = (float2(cell) + 0.5) / dimensions;
+                        const float4 depthSample = depthTexture.sample(depthSampler, cellUV);
+                        const float depth = cameraDepth(depthSample, packed);
+                        if (depth < 1.0 && !cameraReceiver(depthSample, packed)) {
+                            // clip.w is positive view Z for this projection.
+                            // Interpolate 1/w in screen space, not world distance.
+                            const float z0 = 1.0 / mix(invW.x, invW.y, entry);
+                            const float z1 = 1.0 / mix(invW.x, invW.y, exit);
+                            const float sceneZ = constants.projectionDepth.y /
+                                (depth - constants.projectionDepth.x);
+                            const float behind = max(0.0, min(z0, z1) - sceneZ);
+                            const float thickness = 0.02;
+                            // Test only the ray segment inside this texel. A
+                            // jump from background to foreground is not itself
+                            // an intersection. Small depth error fades smoothly.
+                            if (max(z0, z1) >= sceneZ && behind < thickness) {
+                                const float depthSpan = ndcDepth.y - ndcDepth.x;
+                                const float hitT = abs(depthSpan) > 0.0000001
+                                    ? clamp((depth - ndcDepth.x) / depthSpan, entry, exit)
+                                    : entry;
+                                const float hitDistance = mix(distanceOverW.x, distanceOverW.y, hitT) /
+                                    mix(invW.x, invW.y, hitT);
+                                const float2 hitUV = cellUV;
+                                const float edge = min(min(hitUV.x, 1.0 - hitUV.x),
+                                                       min(hitUV.y, 1.0 - hitUV.y));
+                                const float confidence = 1.0 - smoothstep(0.002, thickness, behind);
+                                const float weight = confidence *
+                                    smoothstep(0.0, 0.04, edge) *
+                                    (1.0 - smoothstep(maxDistance * 0.75, maxDistance, hitDistance));
+                                if (weight > 0.0) {
+                                    diagnosticRayHit = 1.0;
+                                    diagnosticHitUV = hitUV;
+                                    reflectionColor = sceneTexture.sample(sceneSampler, hitUV).rgb;
+                                    reflectionWeight = weight * 0.22;
+                                    break;
                                 }
                             }
                         }
                     }
-                    if (hitFound) break;
+                    if (exit >= 1.0) break;
+                    // Advance both axes at an exact corner; never sample a
+                    // zero-length cell or repeat a depth lookup.
+                    const bool advanceX = next.x <= next.y;
+                    const bool advanceY = next.y <= next.x;
+                    if (advanceX) { cell.x += cellStep.x; next.x += stride.x; }
+                    if (advanceY) { cell.y += cellStep.y; next.y += stride.y; }
+                    entry = exit;
                 }
-
-                previousDepthDelta = depthDelta;
-                hasPreviousSample = true;
-                previousRayDistance = distanceAlongRay;
-            } else {
-                // Keep the previous-sample sentinel in the same world-space
-                // distance-delta domain as valid depth samples.
-                previousDepthDelta = -1.0;
-                hasPreviousSample = true;
-                previousRayDistance = distanceAlongRay;
             }
-        }
-
-        if (hitFound) {
-            diagnosticRayHit = 1.0;
-            diagnosticHitUV = hitUV;
-            reflectionColor = sceneTexture.sample(sceneSampler, hitUV).rgb;
-            const float distanceFade = 1.0 - clamp(hitDistance / 12.0, 0.0, 1.0);
-            reflectionWeight = surfaceMask * screenFade *
-                distanceFade * 0.22;
-        }
         }
     }
 
@@ -628,9 +540,7 @@ fragment BloomFragmentOutput bloom_fragment(
         for (uint index = 0; index < 8; ++index) {
             const float4 neighborDepthSample = depthTexture.sample(
                 depthSampler, uv + aoOffsets[index] * texel);
-            const float neighborDepth = constants.depthFlags.x > 0.5
-                ? dot(neighborDepthSample, float4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 0.0))
-                : neighborDepthSample.r;
+            const float neighborDepth = cameraDepth(neighborDepthSample, packed);
             occlusion += smoothstep(0.0015, 0.012, centerDepth - neighborDepth);
         }
     }
@@ -661,7 +571,7 @@ fragment BloomFragmentOutput bloom_fragment(
     float3 finalColor = mapped;
     const uint debugView = uint(constants.depthFlags.z + 0.5);
     if (debugView == 1) {
-        finalColor = centerDepth < 0.999
+        finalColor = centerDepth < 1.0
             ? float3(centerDepth) : float3(0.0);
     } else if (debugView == 2) {
         finalColor = float3(diagnosticReceiverMask,
@@ -672,13 +582,17 @@ fragment BloomFragmentOutput bloom_fragment(
     } else if (debugView == 4) {
         finalColor = diagnosticRayHit > 0.5
             ? float3(diagnosticHitUV, 1.0) : float3(0.0);
+    } else if (debugView == 5) {
+        finalColor = float3(diagnosticRayMarchSteps / 255.0);
+    } else if (debugView == 6) {
+        finalColor = float3(reflectionWeight / 0.22);
     }
     BloomFragmentOutput output;
     output.color = float4(finalColor, 1.0);
     output.diagnostics = float4(
-        centerDepth < 0.999 ? 1.0 : 0.0,
+        centerDepth < 1.0 ? 1.0 : 0.0,
         diagnosticReceiverMask,
-        diagnosticRayMarchSteps / 96.0,
+        diagnosticRayMarchSteps / 255.0,
         diagnosticRayHit);
     return output;
 }
@@ -2008,8 +1922,7 @@ void GpuRenderer::processSsrDiagnosticsReadback() {
             if (pixel[0] >= 128U) ++result.depthValidPixels;
             if (pixel[1] >= 128U) ++result.reflectivePixels;
             if (pixel[3] >= 128U) ++result.rayHitPixels;
-            const auto steps = static_cast<std::uint64_t>(
-                (static_cast<unsigned int>(pixel[2]) * 96U + 127U) / 255U);
+            const auto steps = static_cast<std::uint64_t>(pixel[2]);
             if (steps > 0U) {
                 ++result.rayMarchPixels;
                 result.rayMarchSteps += steps;
@@ -2108,6 +2021,7 @@ bool GpuRenderer::renderFrame(
         struct DepthConstants { Matrix4 mvp; Matrix4 model; float depthFlags[4]; } constants{};
         constants.model = model;
         constants.depthFlags[0] = shadowDepthPacked_ ? 1.0F : 0.0F;
+        constants.depthFlags[1] = item.gpuMeshIndex == 2U ? 1.0F : 0.0F;
         constants.mvp = multiply(viewProjection, model);
         SDL_PushGPUVertexUniformData(commandBuffer, 0, &constants,
             static_cast<Uint32>(sizeof(constants)));
@@ -2282,6 +2196,18 @@ bool GpuRenderer::renderFrame(
     compositeConstants.depthFlags[0] = shadowDepthPacked_ ? 1.0F : 0.0F;
     compositeConstants.depthFlags[1] = ssrEnabled ? 1.0F : 0.0F;
     compositeConstants.depthFlags[2] = static_cast<float>(ssrDebugView);
+    compositeConstants.projectionDepth[0] = projection[10];
+    compositeConstants.projectionDepth[1] = projection[14];
+    compositeConstants.floorNormal[1] = 1.0F;
+    for (const SceneRenderItem& item : renderItems) {
+        if (!item.renderOnGpu || item.object == nullptr || !item.object->visible ||
+            item.gpuMeshIndex != 2U) continue;
+        const Matrix4 normalTransform = normalMatrix(item.object->transform);
+        compositeConstants.floorNormal[0] = normalTransform[4];
+        compositeConstants.floorNormal[1] = normalTransform[5];
+        compositeConstants.floorNormal[2] = normalTransform[6];
+        break;
+    }
     SDL_PushGPUFragmentUniformData(commandBuffer, 0, &compositeConstants,
         static_cast<Uint32>(sizeof(compositeConstants)));
     SDL_DrawGPUPrimitives(compositePass, 3, 1, 0, 0);

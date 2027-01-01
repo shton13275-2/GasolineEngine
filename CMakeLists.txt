@@ -177,4 +177,8 @@ if(BUILD_TESTING)
     add_executable(originalengine_gpu_render_diagnostics_tests tests/gpu_render_diagnostics_tests.cpp)
     target_link_libraries(originalengine_gpu_render_diagnostics_tests PRIVATE originalengine)
     add_test(NAME gpu_render_diagnostics COMMAND originalengine_gpu_render_diagnostics_tests)
+
+    add_executable(originalengine_ssr_dda_tests tests/ssr_dda_tests.cpp)
+    target_compile_features(originalengine_ssr_dda_tests PRIVATE cxx_std_20)
+    add_test(NAME ssr_dda_reference COMMAND originalengine_ssr_dda_tests)
 endif()

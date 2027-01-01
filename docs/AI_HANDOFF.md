@@ -137,7 +137,7 @@ GitHubには少なくとも次のブランチが存在する。
 - OBJのUVはGPUへ渡し、画像の行方向に合わせてVを反転する。UVの有無は専用の頂点属性で管理し、負のUV値や0〜1範囲外の有効な座標を欠落扱いしない。UVがない頂点のみテクスチャなしfallbackにする。
 - OBJにvnがある場合はその法線を使用し、ない場合は三角形ごとのflat normalを生成する。
 - per-object uniformにMVP、model、inverse-transpose normal matrix、camera position、material parameters、shadow transform、depth-format flagを渡す。fragment shaderはGGX distribution、Smith-Schlick geometry、Schlick FresnelによるCook-Torrance metallic-roughness PBRを方向光と減衰付きポイントライトに適用し、1024×1024 directional shadow mapを3×3 PCFで参照する。回転キューブはUVなしのemissive cyan materialを使う。
-- 単一サンプルcamera-depth prepassを行い、fullscreen compositeで8近傍depth SSAOと床専用の実験的SSRを計算する。SSRは64ステップのscreen-space ray marchと4段階のbinary refinementを使用するが、screen-edge/disocclusion制限があり、以前の実機スクリーンショットでは反射の繰り返し・櫛状artifactが確認されている。最新の24-bit depth fallback修正を含むIPAでの再確認は未実施。
+- 単一サンプルcamera-depth prepassを行い、fullscreen compositeで8近傍depth SSAOと床専用の実験的SSRを計算する。SSRは最大255反復のscreen-space grid DDAと透視補正付き深度区間判定を使用するが、screen-edge/disocclusion制限があり、以前の実機スクリーンショットでは反射の繰り返し・櫛状artifactが確認されている。最新の24-bit depth fallback修正を含むIPAでの再確認は未実施。
 - scene colorは対応時にR16G16B16A16_FLOATのsampleable HDR targetを使い、final compositeでACES fitted tone mappingを適用する。4x MSAAはscene color/depth両formatが対応する場合だけ使い、非対応時はsingle-sampleへfallbackする。compositeは反射・SSAO後に9-tap bloomを適用し、single-sample overlay pipelineでUIを描画する。
 - camera-depth prepassとdirectional shadow mapはR32_FLOATを優先し、非対応時はR8G8B8A8_UNORMへnormalized depthを24-bit RGBでpack/unpackする。iOS CIではGpuRenderer.cppから8つの埋め込みMSL文字列を抽出し、Xcode Metal CLIでコンパイル・library linkする。この検証はMSL source compilationを確認するもので、runtime pipeline作成や実機描画を保証しない。
 
@@ -224,7 +224,7 @@ GitHubには少なくとも次のブランチが存在する。
 | `shaders/Source/` | HLSL shader source |
 | `assets/demo.obj` | デモ用ピラミッド |
 | `assets/demo_texture.ppm` | デモ用テクスチャ |
-| `tests/` | 13 CTest targets: カメラ、衝突、シーン、shared scene render items、OBJ、PPM、Renderer、GPU復旧、GPUジオメトリ、GPU render diagnostics labels、タッチオーバーレイ、backend switch input、primitive meshes |
+| `tests/` | 14 CTest targets: カメラ、衝突、シーン、shared scene render items、OBJ、PPM、Renderer、GPU復旧、GPUジオメトリ、GPU render diagnostics labels、タッチオーバーレイ、backend switch input、primitive meshes |
 | `.github/workflows/build.yml` | Windows build/testとiOS unsigned IPA |
 
 ## 7. 操作方法
@@ -827,7 +827,7 @@ GPU shadow target format fallback — 2026-11-03
 - The iOS workflow compiles each extracted source with `xcrun -sdk iphoneos metal -c` and links the AIR outputs into a temporary `.metallib` before building the unsigned app. This is a CI source-compilation check; the runtime still creates SDL_GPU shaders from embedded MSL strings.
 - This check is intended to catch MSL syntax/type/compiler errors that the C++ compiler cannot see. It does not verify SDL_GPU pipeline creation, device-specific texture-format support, shader binding compatibility at runtime, or visual rendering on a physical iPhone.
 - Updated the current implementation summary to reflect Cook-Torrance PBR, directional shadow mapping, depth-neighborhood SSAO, experimental floor-only SSR, HDR/ACES compositing, and 24-bit packed depth fallback. The physical screenshot from the earlier IPA still showed repeated/combed SSR artifacts; the latest packed-depth change has not yet been verified on-device.
-- CMakeLists.txt currently registers 13 CTest targets, including `scene_render_items` and `gpu_render_diagnostics`; README and handoff counts now match the actual registrations.
+- CMakeLists.txt currently registers 14 CTest targets, including `scene_render_items` and `gpu_render_diagnostics`; README and handoff counts now match the actual registrations.
 
 
 ### GPU SSR manual toggle — 2026-11-04
@@ -950,7 +950,7 @@ GPU shadow target format fallback — 2026-11-03
 
 - On the current source, `createDepthTexture()` waits for an outstanding `ssrDiagnosticsFence_` before replacing size-dependent diagnostic/depth targets. SDL 3.2.10 documents `SDL_WaitForGPUFences` as returning false on failure and requiring `SDL_GetError()`. The previous failure branch released the fence and continued without reporting the failed wait.
 - The resize path now captures the SDL error in both `ssrDiagnosticsError_` and `lastError_`, then returns false. `renderFrame()` submits the already-acquired swapchain command buffer and reports the GPU frame failure; the existing main-loop recovery releases the GPU renderer and attempts CPU renderer recreation. The pending diagnostic resources remain owned by the renderer until shutdown cleanup.
-- No SDL_GPU fence-wait failure-injection test exists in the current 13 CTest targets. The change requires the next Windows/iOS CI run; CI does not prove the physical-device failure path.
+- No SDL_GPU fence-wait failure-injection test exists in the current 14 CTest targets. The change requires the next Windows/iOS CI run; CI does not prove the physical-device failure path.
 - Actions run #445 on 2026-11-07 used `actions/checkout@v4`, `actions/cache@v4`, and `actions/upload-artifact@v4`, and emitted the Node.js 20 deprecation warning. This branch's workflow was updated to `actions/checkout@v7.0.1`, `actions/cache@v6.1.0`, and `actions/upload-artifact@v7.0.2`; their action manifests declare Node.js 24. Run #445 used hosted runner version 2.338.2, above the cache v6 minimum 2.327.1. Run #447 on 2026-11-09 executed all three updated actions on Windows and iOS without a Node.js 20 deprecation warning.
 - Run #445's Discord Notification job completed with success but its log explicitly reported that `DISCORD_WEBHOOK_URL` was not configured and delivery was skipped. A successful job conclusion therefore did not prove a Discord message was delivered. The README now records this distinction.
 
@@ -966,7 +966,7 @@ GPU shadow target format fallback — 2026-11-03
 ## SSR GPU format diagnostics verification — 2026-11-09
 
 - Commit `ec68ef96e283eced4853fe5390d3fe9715af65de` was verified by Actions run [#447](https://github.com/shton13275-2/GasolineEngine/actions/runs/42539901461), whose `head_sha` matched the commit.
-- Windows: Release build, engine-only build, one-frame smoke test, all 13 CTest targets, and Windows artifact upload succeeded. The new `gpu_render_diagnostics` test passed as test 13/13.
+- Windows: Release build, engine-only build, one-frame smoke test, all 14 CTest targets, and Windows artifact upload succeeded. The new `gpu_render_diagnostics` test passed as test 13/13.
 - iOS Device: CMake configure, extraction of all 8 embedded MSL sources, Metal compilation/library link, Bundle Identifier check (`com.gasolineengine.demo`), unsigned app build, IPA packaging/integrity verification, and artifact upload succeeded.
 - Discord Notification completed successfully. `DISCORD_WEBHOOK_URL` was present as a masked secret, both build results were `success`, and the `curl --fail-with-body` step completed without an HTTP error. The workflow log does not expose the secret or message body.
 - Artifacts: Windows x64 ID `13640654515`; iOS unsigned IPA ID `13641535582` (776,022 bytes).
@@ -1084,3 +1084,12 @@ GPU shadow target format fallback — 2026-11-03
 - The iOS IPA packaging step checks that every source file under `assets/` exists in the generated app bundle at the same relative path before creating the IPA.
 - Windows packaging already copies the complete `assets/` directory after building.
 - This verifies resource packaging in CI. It does not prove that every MTL image decoder or GPU texture path works on a physical iPhone.
+
+
+## SSR pixel-grid traversal redesign — 2027-01-01
+
+- Replaces the 96-step geometric world-space march with screen-space grid DDA. Each nonempty visited depth texel is sampled once; the traversal advances both axes on corner ties, stops at the viewport, and has a 255-iteration cap. Positive clip W is view depth in the current projection; inverse W and distance/W are interpolated in screen space. Near/far clipping is applied before perspective division. The ray starts 0.02 world units along the actual reflected direction, skips the source texel, and ends at 12 world units; distance fade reaches zero at the same endpoint.
+- The camera-depth prepass marks the existing demo floor mesh (GPU mesh index 2) on the visible texel: negative depth for R32_FLOAT, alpha zero for packed RGBA8. The directional shadow pass does not set the marker. SSR and SSAO decode the original unsigned depth; SSR excludes marked receiver texels from hits. The single demo-floor normal is transformed by its model normal matrix. This removes the fixed world-Y receiver band but is not a general multiple-reflective-material system.
+- The hit test compares the camera-depth sample against the perspective-correct ray interval inside that texel, in linear view-Z units. It does not treat a discontinuity between two texels as a crossing, or require all four surrounding texels to have continuous depth. A 0.02 view-unit behind-surface tolerance fades from 0.002; scene color is sampled at the accepted texel center. These are initial parameters, not device-tuned values.
+- DBG modes 0–4 retain normal/depth/receiver/hit/UV output; modes 5 and 6 show depth lookup count (0–255) and final reflection weight normalized by 0.22. The diagnostic blue byte now contains the exact count and the log labels samples trace=dda255. The 255-iteration cap can truncate long projected rays, and real GPU cost, thin geometry, edge coverage and visual artifacts still require physical iPhone validation. SSR cannot reflect off-screen or hidden geometry. No temporal accumulation or arbitrary-material normal buffer is added.
+- The CPU-only ssr_dda_reference CTest checks grid traversal, ties, viewport and budget, perspective interpolation, projection inversion, local interval acceptance and diagnostic quantization; it is a numerical reference, not execution of MSL. Existing CI separately compiles embedded MSL and builds the Windows and iOS targets. Do not report physical-device visual success from compilation.
