@@ -216,7 +216,7 @@ jobs:
           bundle_id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" ipa/Payload/originalengine_app.app/Info.plist)"
           test "$bundle_id" = "com.gasolineengine.demo"
           binary=ipa/Payload/originalengine_app.app/originalengine_app
-          xcrun lipo -verify_arch arm64 "$binary"
+          xcrun lipo "$binary" -verify_arch arm64
           dependencies="$(xcrun otool -L "$binary")"
           if printf '%s\n' "$dependencies" | grep -Ei "SDL3[^[:space:]]*\\.dylib|SDL3\\.framework"; then
             echo "::error::Expected static SDL3 linkage in the iOS app."

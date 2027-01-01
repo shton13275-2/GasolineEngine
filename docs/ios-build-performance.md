@@ -13,3 +13,5 @@ The old cache stored only SDL3 sources: the SDL build and feature probes still r
 3. Compare job elapsed time, cache restore, dependency build (cold only), app configure and app build using actual job timestamps and CMake log durations, not the total workflow time. Keep the toolchain versions and run/attempt identifiers alongside results.
 
 No physical iPhone test is implied by CI. Initial cold/warm CI timings are not yet measured.
+
+Initial implementation [#466](https://github.com/shton13275-2/GasolineEngine/actions/runs/53077852495) built and installed SDL successfully but failed architecture verification because Apple's `lipo` expects the input path before `-verify_arch arm64`. Both archive and app verification commands were corrected; this failed attempt is not counted as a successful cold benchmark.

@@ -30,7 +30,7 @@ verify() {
     test -s "$package/SDL3staticTargets-release.cmake"
     test "$(cat "$prefix/.gasoline-fingerprint")" = "$(fingerprint)"
     (cd "$prefix" && shasum -a 256 -c .gasoline-checksums >/dev/null)
-    xcrun lipo -verify_arch arm64 "$prefix/lib/libSDL3.a"
+    xcrun lipo "$prefix/lib/libSDL3.a" -verify_arch arm64
 }
 
 build() {
