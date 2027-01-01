@@ -86,31 +86,47 @@ jobs:
       - name: Set up CMake
         uses: lukka/get-cmake@latest
 
-      - name: Record Xcode version
-        id: xcode-version
+      - name: Fingerprint iOS SDL3 toolchain
+        id: sdl3-toolchain
         shell: bash
         run: |
-          xcode_version="$(xcodebuild -version | paste -sd ' ' -)"
-          echo "version=$xcode_version" >> "$GITHUB_OUTPUT"
+          key="$(bash scripts/prepare_ios_sdl3.sh fingerprint)"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "SDL3 cache fingerprint: $key"
 
-      - name: Cache SDL3 source
+      - name: Cache installed iOS SDL3
+        id: sdl3-cache
         uses: actions/cache@v6.1.0
         with:
-          path: build-ios/_deps/sdl3-src
-          key: ios-sdl3-source-${{ runner.os }}-${{ steps.xcode-version.outputs.version }}-${{ hashFiles('CMakeLists.txt') }}
-          restore-keys: |
-            ios-sdl3-source-${{ runner.os }}-
+          path: ${{ runner.temp }}/gasoline-sdl3-ios
+          key: ios-sdl3-static-v1-${{ steps.sdl3-toolchain.outputs.key }}
+
+      - name: Build and install iOS SDL3 (cache miss)
+        if: steps.sdl3-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash scripts/prepare_ios_sdl3.sh build
+
+      - name: Verify installed iOS SDL3
+        shell: bash
+        env:
+          SDL3_CACHE_HIT: ${{ steps.sdl3-cache.outputs.cache-hit }}
+        run: |
+          bash scripts/prepare_ios_sdl3.sh verify
+          echo "SDL3 cache hit: ${SDL3_CACHE_HIT:-false}"
+          echo "SDL3 cache hit: ${SDL3_CACHE_HIT:-false}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Configure iOS Device
-        run: >-
-          cmake -S . -B build-ios -G Xcode
-          -DCMAKE_SYSTEM_NAME=iOS
-          -DCMAKE_OSX_SYSROOT=iphoneos
-          -DCMAKE_OSX_ARCHITECTURES=arm64
-          -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0
-          -DORIGINALENGINE_BUILD_APP=ON
-          -DBUILD_TESTING=OFF
-          -DFETCHCONTENT_UPDATES_DISCONNECTED=ON
+        shell: bash
+        run: |
+          time cmake -S . -B build-ios -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DORIGINALENGINE_BUILD_APP=ON \
+            -DBUILD_TESTING=OFF \
+            -DORIGINALENGINE_USE_PREBUILT_SDL3=ON \
+            "-DSDL3_DIR=$RUNNER_TEMP/gasoline-sdl3-ios/lib/cmake/SDL3"
 
       - name: Compile embedded Metal shader sources
         shell: bash
@@ -199,6 +215,13 @@ jobs:
           /usr/bin/unzip -Z1 ipa/GasolineEngine-iOS-unsigned.ipa | grep -Fxq "Payload/originalengine_app.app/originalengine_app"
           bundle_id="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" ipa/Payload/originalengine_app.app/Info.plist)"
           test "$bundle_id" = "com.gasolineengine.demo"
+          binary=ipa/Payload/originalengine_app.app/originalengine_app
+          xcrun lipo -verify_arch arm64 "$binary"
+          dependencies="$(xcrun otool -L "$binary")"
+          if printf '%s\n' "$dependencies" | grep -Ei "SDL3[^[:space:]]*\\.dylib|SDL3\\.framework"; then
+            echo "::error::Expected static SDL3 linkage in the iOS app."
+            exit 1
+          fi
 
       - name: Upload unsigned IPA
         uses: actions/upload-artifact@v7.0.2

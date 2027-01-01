@@ -44,22 +44,35 @@ endif()
 
 # SDL3 is a dependency of the engine library itself (Renderer3D and GpuRenderer),
 # not only of the optional sample application.
-include(FetchContent)
-set(SDL_TEST OFF CACHE BOOL "" FORCE)
-set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
-if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
-    # iOS app bundles must not depend on an unbundled SDL dylib.
-    # Build SDL3 as a static library and link it into the executable.
-    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+option(ORIGINALENGINE_USE_PREBUILT_SDL3 "Use an installed iOS SDL3 static package" OFF)
+if(ORIGINALENGINE_USE_PREBUILT_SDL3)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" OR NOT IS_DIRECTORY "${SDL3_DIR}")
+        message(FATAL_ERROR "Prebuilt SDL3 requires iOS and an explicit SDL3_DIR.")
+    endif()
+    find_package(SDL3 3.2.10 EXACT CONFIG REQUIRED COMPONENTS SDL3-static
+        PATHS "${SDL3_DIR}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    if(NOT TARGET SDL3::SDL3-static)
+        message(FATAL_ERROR "The installed SDL3 package must provide SDL3::SDL3-static.")
+    endif()
+    message(STATUS "Using installed iOS SDL3 package: ${SDL3_CONFIG}")
+else()
+    include(FetchContent)
+    set(SDL_TEST OFF CACHE BOOL "" FORCE)
+    set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+    if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        # iOS app bundles must not depend on an unbundled SDL dylib.
+        # Build SDL3 as a static library and link it into the executable.
+        set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+        set(SDL_STATIC ON CACHE BOOL "" FORCE)
+    endif()
+    FetchContent_Declare(
+        SDL3
+        GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+        GIT_TAG release-3.2.10
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(SDL3)
 endif()
-FetchContent_Declare(
-    SDL3
-    GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
-    GIT_TAG release-3.2.10
-    GIT_SHALLOW TRUE
-)
-FetchContent_MakeAvailable(SDL3)
 if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
     target_link_libraries(originalengine PUBLIC SDL3::SDL3-static)
 else()
