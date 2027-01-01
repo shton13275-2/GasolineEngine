@@ -199,8 +199,8 @@ fragment float4 main_fragment(
     const float4 texel = input.hasTexCoord < 0.5 ? float4(1.0)
         : baseColorTexture.sample(baseColorSampler, input.uv);
     const bool texturedAlpha = input.textureAlpha > 0.5;
-    const float alpha = input.materialOpacity * (texturedAlpha ? texel.a : 1.0);
-    if (alpha <= 0.0) discard_fragment();
+    const float surfaceAlpha = input.materialOpacity * (texturedAlpha ? texel.a : 1.0);
+    if (surfaceAlpha <= 0.0) discard_fragment();
     // Alpha-bearing textures are uploaded premultiplied so linear filtering
     // and generated mipmaps cannot bleed RGB from fully transparent texels.
     const float3 straightColor = texturedAlpha ? texel.rgb / max(texel.a, 0.000001)
@@ -311,7 +311,7 @@ fragment float4 main_fragment(
         const float3 denominator = color * (2.43 * color + 0.59) + 0.14;
         color = clamp(numerator / max(denominator, 0.0001), 0.0, 1.0);
     }
-    return float4(color, alpha);
+    return float4(color, surfaceAlpha);
 }
 )metal";
 

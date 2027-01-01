@@ -1119,3 +1119,5 @@ Verified [Build #467](https://github.com/shton13275-2/GasolineEngine/actions/run
 - `TextureImageLoader` uses checked OS WIC and ImageIO paths for PNG/JPEG; existing PPM/BMP remain portable. See README and GPU integration docs for bounded input/output, license/security choices, platform limits and PNG alpha behavior. No SDL3 dependency cache redesign.
 - CPU and GPU multiply MTL scalar alpha by PNG texel alpha. PNG alpha triangles stay in the transparent pass rather than corrupting SSR inputs. GPU texture filtering/mips use premultiplied RGB to reduce transparent edge bleed; shader restores straight RGB for lighting/blending.
 - Regression: new `texture_image_loader` CTest; software rasterizer test expanded. Local PPM and DDA numerical tests and MSL extraction ran; Windows/iOS CI must verify exact new SHA, and iPhone needs runtime PNG/JPEG/alpha/mipmap validation.
+
+- First PNG/JPEG CI (commit `2b613d2`, run `53087476086`) found an MSL local-name collision between surface transparency and the existing GGX alpha variable. Renamed the surface value to `surfaceAlpha`; this preserves the blend math. Recheck CI at the corrected SHA.
